@@ -29,6 +29,7 @@ _diag: DiagnosticCollector | None = None
 class BackendConfigurationError(RuntimeError):
     """The configured backend cannot be constructed from current environment."""
 
+
 _METALLIC_VARIANTS = set(METALLIC_VARIANTS)
 
 
@@ -830,135 +831,166 @@ def _color_name(request: RecolorRequest) -> str:
     return hex_code
 
 
-def build_recolor_prompt(request: RecolorRequest, object_label: str, color_name: str) -> str:
-    """Build a material-aware recoloring prompt with clearly visible surface cues."""
+def build_recolor_prompt(
+    request: RecolorRequest,
+    object_label: str,
+    color_name: str,
+) -> str:
+    """Build a concise, material-aware prompt for FLUX.2 Klein.
+
+    The prompt asks the model to recolor the existing surface, preserve visible
+    source details, and avoid inventing material features that are not present.
+    The selection image is described as a visual reference, not as a native
+    inpainting mask; final mask enforcement remains the responsibility of the
+    existing local compositing stage.
+    """
     material = _normalize_material(getattr(request, "material", "object"))
-    color = str(
-        color_name
-        or getattr(request, "hex_color", "")
-        or f"#{int(request.color_hex) & 0xFFFFFF:06X}"
-    )
-    try:
-        raw_hex = getattr(request, "color_hex", None)
-        if isinstance(raw_hex, str):
-            hex_text = raw_hex.strip().removeprefix("#")
-            if hex_text.lower().startswith("0x"):
-                hex_text = hex_text[2:]
-            hex_value = int(hex_text, 16)
-        else:
-            hex_value = int(raw_hex)
-        hex_color = f"#{hex_value & 0xFFFFFF:06X}"
-    except (TypeError, ValueError):
-        hex_color = color if color.startswith("#") else str(getattr(request, "hex_color", color))
 
+    # Resolve the requested RGB first so HEX and RGB in the prompt cannot drift
+    # apart when optional request fields are absent or inconsistent.
     try:
-        rgb = tuple(int(v) for v in (request.color_r, request.color_g, request.color_b))
+        rgb_source = getattr(request, "target_rgb", None)
+        if rgb_source is None:
+            rgb_source = (
+                request.color_r,
+                request.color_g,
+                request.color_b,
+            )
+        rgb_values = tuple(int(np.clip(int(v), 0, 255)) for v in rgb_source)
+        if len(rgb_values) != 3:
+            raise ValueError("RGB color must contain exactly three channels")
+        rgb = rgb_values
     except (AttributeError, TypeError, ValueError):
-        rgb = tuple(int(v) for v in request.target_rgb)
+        rgb = (128, 128, 128)
+        logger.warning("build_recolor_prompt: invalid target RGB; using neutral fallback")
 
-    label = str(object_label or "").strip()
-    if not label or label.lower() in {"object", "selected object", "unknown object"}:
-        label = f"{material} object" if material not in {"", "object"} else "selected object"
+    hex_color = "#{:02X}{:02X}{:02X}".format(*rgb)
+    color = " ".join(str(color_name or hex_color).split())[:64]
 
-    # Ask for materially legible texture, rather than just naming the material.
-    # Avoid inventing new geometry or arbitrary patterns.
+    label = " ".join(str(object_label or "").replace("\n", " ").split())[:80]
+    if label.lower() in {"", "object", "selected object", "unknown object"}:
+        label = (
+            f"{material} object"
+            if material not in {"", "object"}
+            else "selected object"
+        )
+
+    # These rules describe how to preserve the source material. They deliberately
+    # avoid demanding that features be added when they are absent in the photo.
     if material == "no_texture":
         material_rule = (
-            "This is intentionally a clean, uniform matte surface. Keep it smooth and matte; "
-            "do not add grain, weave, pores, gloss, patterns or decorative details. Preserve "
-            "the source lighting and all edges."
+            "Preserve the original smooth, uniform surface and its existing matte "
+            "or glossy finish. Do not add grain, pores, weave, scratches, patterns "
+            "or other surface details."
         )
     elif material == "wood":
         material_rule = (
-            "Make the surface read clearly as real wood at normal viewing size. The directional "
-            "wood grain must remain plainly visible, with natural long grain lines, growth-ring "
-            "variation where present, pores, knots and worn edges. Keep believable lighter and "
-            "darker grain contrast beneath the requested hue; do not wash the grain out or turn "
-            "the wood into a smooth painted plastic surface. Follow the source grain direction and "
-            "do not invent knots or a repeating fake pattern."
+            "Preserve the existing wood grain direction, scale and natural tonal "
+            "variation. Retain visible growth rings, knots, pores, scratches and "
+            "worn edges only where they already exist in the source. Keep natural "
+            "lighter and darker grain variation under the new hue. Do not invent "
+            "knots, cracks or repeating patterns."
         )
     elif material == "fabric":
         material_rule = (
-            "Make the surface read clearly as real fabric. Keep the woven thread structure or "
-            "fibres visibly legible, including small interlaced strands, soft fuzz where present, "
-            "stitching, seams and natural folds. Preserve fabric-specific soft highlights and "
-            "micro-shadows; do not flatten the weave into a solid smooth color or invent a print."
+            "Preserve the existing fabric weave, threads, fibres, pile, stitching, "
+            "seams and folds. Maintain the original weave scale, softness and "
+            "textile structure. Do not invent prints, embroidery or additional "
+            "stitching."
         )
     elif material == "leather":
         material_rule = (
-            "Make the surface read clearly as genuine leather, not smooth plastic. Its fine pebble "
-            "grain, tiny pores, natural creases, irregular grain spacing, edge wear and stitching "
-            "should be plainly visible with realistic micro-shadowing. Strengthen the visibility of "
-            "these leather cues moderately if they are faint in the source, while keeping the same "
-            "grain scale and avoiding exaggerated bumps, fake repeating patterns, new seams or logos. "
-            "Keep a believable leather sheen rather than a flat digital paint layer."
+            "Preserve the leather's existing grain, pores, creases, natural "
+            "irregularities, edge wear and stitching where visible. Maintain the "
+            "original grain scale and natural sheen. Do not add artificial bumps, "
+            "scratches, seams or decorative details."
         )
     elif material == "glass":
         material_rule = (
-            "Make the surface read as real glass through physically plausible transparency, refraction, "
-            "edge thickness, rim highlights and reflections. Keep the original scene visible through "
-            "the glass. Apply the requested tint to the glass only; never tint the background seen "
-            "through it, and do not make the glass opaque or plastic-like."
+            "Preserve the original transparency, refraction, reflections and edge "
+            "highlights. Apply the requested tint to the glass surface only. Keep "
+            "the original scene visible through the glass. Do not turn transparent "
+            "glass into opaque plastic."
         )
-    elif material in {"metal", "bronze"} or material in _METALLIC_VARIANTS:
+    elif material == "bronze":
         material_rule = (
-            "Make the surface read unmistakably as real metal. Preserve or clarify the source's "
-            "brushed grain, polished reflectivity, directional specular streaks, crisp bright "
-            "highlights and deep reflected shadows. Metal must have a strong but realistic "
-            "highlight-to-shadow contrast and cannot look like flat matte paint. Retain existing "
-            "scratches and wear; do not invent engraving, dents or a different finish."
+            "Preserve the original bronze finish, reflections, surface relief and "
+            "existing patina. Retain natural variations in brightness and metallic "
+            "highlights. Do not invent corrosion, dents or decorative details."
+        )
+    elif material == "metal" or material in _METALLIC_VARIANTS:
+        material_rule = (
+            "Preserve the original metal finish, whether brushed, polished, matte "
+            "or reflective. Maintain existing directional highlights, reflections, "
+            "specular areas, scratches and wear. Do not turn metal into flat matte "
+            "paint or invent engravings, dents or scratches."
         )
     elif material == "plastic":
         material_rule = (
-            "Make the surface read as the same type of real plastic as the source: visibly preserve "
-            "its matte or glossy response, smooth molded transitions, subtle fine surface texture, "
-            "edge highlights and realistic reflections. Keep those highlights and micro-contrast "
-            "visible under the new hue; do not flatten it into a featureless color fill or add fake grain."
+            "Preserve the original plastic finish, whether matte, glossy or "
+            "semi-gloss. Maintain existing molded transitions, edge highlights, "
+            "reflections and subtle surface texture. Do not introduce artificial "
+            "grain, scratches or a different surface finish."
         )
     elif material == "ceramic":
         material_rule = (
-            "Make the surface read as glazed or unglazed ceramic according to the source. Preserve "
-            "the glaze response, coherent specular highlights, subtle pores or tiny imperfections "
-            "where present, and the transition between bright and shaded areas. Do not flatten the "
-            "surface or add decorative patterns."
+            "Preserve the original ceramic finish, whether glazed or unglazed. "
+            "Maintain existing glaze highlights, reflections, pores and small "
+            "imperfections only where visible. Do not invent decorative patterns "
+            "or cracks."
         )
     elif material == "concrete":
         material_rule = (
-            "Make the surface read clearly as real concrete or cement. The small mineral aggregate, "
-            "pores, pits, grainy roughness, tiny chips and weathering must remain visible, with varied "
-            "micro-shadows and restrained natural irregularity. Do not smooth the texture away, make "
-            "the surface look like flat paint, or invent large cracks or new damage."
+            "Preserve the existing concrete texture, including visible aggregate, "
+            "pores, pits, roughness and small chips. Maintain the original scale "
+            "and distribution of these details. Do not invent large cracks, "
+            "damage or repeating textures."
         )
     else:
         material_rule = (
-            "Clearly retain the source object's real material signature: visible microtexture, "
-            "surface roughness, appropriate highlights, reflections and natural wear. Make these cues "
-            "readable at normal viewing size without adding arbitrary patterns or changing geometry; "
-            "the requested hue must not become a flat uniform overlay."
+            "Preserve the source material's existing surface character, roughness, "
+            "texture, reflections and natural wear. Maintain the original scale "
+            "and appearance of visible details. Do not invent new material features "
+            "or patterns."
         )
 
     prompt = (
-        "PHOTOREALISTIC MATERIAL-AWARE COLOR EDIT. input_image_0 is the original photograph. "
-        "input_image_1 is the binary selection map: white marks the selected object surface and "
-        "black marks areas to preserve. Edit the same photograph, not a new scene. Change the "
-        f"surface color of the selected {label} to {color} (HEX {hex_color}, RGB {rgb}). "
-        "The target hue must be clearly recognizable, but the surface must still look like a real "
-        "photographed material, not a digitally painted flat area. Material texture and physically "
-        "plausible surface response should be clearly visible at normal viewing size, with sufficient "
-        "local contrast to read naturally. "
-        f"{material_rule} "
-        "Preserve the exact object identity, silhouette, proportions, geometry, components, joints, "
-        "edges, seams, accessories, position, orientation, camera angle and perspective. Keep the "
-        "original lighting direction and broad shading consistent; retain realistic local highlights, "
-        "shadows and surface relief. Do not add or remove objects, lettering, logos, seams or "
-        "decorative patterns. Do not reshape the object or alter any unselected area or background. "
-        "Prioritize material realism and visible existing surface detail while keeping the same object "
-        "and the same photograph."
+        "PHOTOREALISTIC OBJECT RECOLORING. Edit the original photograph, not a "
+        "newly created scene.\n\n"
+        "REFERENCE IMAGES: input_image_0 is the original photograph. "
+        "input_image_1 is a binary selection reference: white indicates the "
+        "selected surface and black indicates areas intended to remain unchanged. "
+        "Use the second image only to understand the selected region; do not "
+        "reproduce the selection map in the result.\n\n"
+        "COLOR EDIT: Recolor the selected surface of the "
+        f"{label} to {color}. Target color: HEX {hex_color}, RGB {rgb}. "
+        "Make the requested hue clearly recognizable while preserving realistic "
+        "brightness variation, shadows, highlights and reflections. The result "
+        "must look like the material itself has changed color, not like a flat "
+        "digital paint overlay.\n\n"
+        f"MATERIAL CHARACTER: {material_rule}\n\n"
+        "OBJECT AND SCENE PRESERVATION: Keep the same physical object, identity, "
+        "silhouette, proportions, geometry, components, joints, edges, seams, "
+        "accessories, position, orientation, camera angle and perspective. "
+        "Preserve the original lighting direction, shadows, highlights and "
+        "surface relief. Do not add, remove, redesign or reshape any object. "
+        "Do not invent texture, patterns, lettering, logos, seams, scratches "
+        "or decorative details. Do not change the background or unselected "
+        "objects. Preserve the original photograph and its composition.\n\n"
+        "PRIORITY: accurate target hue, preservation of the source material's "
+        "visible characteristics, preservation of object geometry and preservation "
+        "of the original scene."
     )
-    if material in {"metal", "bronze"} and bool(getattr(request, "patina", False)):
+
+    if (
+        (material in {"metal", "bronze"} or material in _METALLIC_VARIANTS)
+        and bool(getattr(request, "patina", False))
+    ):
         prompt += (
-            " Add subtle, physically plausible aged metal patina that follows the existing surface "
-            "relief; preserve the main metal reflections, geometry, design and engraved details."
+            "\n\nPATINA: Apply only a subtle, physically plausible aged-metal "
+            "patina that follows the existing surface relief. Preserve the "
+            "original metal structure, reflections, geometry and engraved "
+            "details. Do not create artificial corrosion or damage."
         )
 
     logger.info(
@@ -966,6 +998,7 @@ def build_recolor_prompt(request: RecolorRequest, object_label: str, color_name:
         material, color, label, len(prompt),
     )
     return prompt
+
 
 # Backwards compatibility with the earlier internal function name.
 build_inpaint_prompt = build_recolor_prompt
@@ -1240,8 +1273,8 @@ def _restore_detail(painted: np.ndarray, original: np.ndarray, mask: np.ndarray,
     # preserving sharp recolouring inside the mask.
     low = cv2.GaussianBlur(src, (0, 0), sigmaX=0.8, sigmaY=0.8)
     orig_u8 = np.clip(o, 0, 255).astype(np.uint8)
-    orig_lab = cv2.cvtColor(orig_u8, cv2.COLOR_RGB2LAB).astype(np.float32)
     blur_orig = cv2.GaussianBlur(orig_u8, (0, 0), sigmaX=0.8, sigmaY=0.8)
+    orig_lab = cv2.cvtColor(orig_u8, cv2.COLOR_RGB2LAB).astype(np.float32)
     blur_lab = cv2.cvtColor(blur_orig, cv2.COLOR_RGB2LAB).astype(np.float32)
     detail_l = orig_lab[..., 0] - blur_lab[..., 0]
     low_lab = cv2.cvtColor(low, cv2.COLOR_RGB2LAB).astype(np.float32)
@@ -1311,8 +1344,7 @@ def _shift_mean_to(image: np.ndarray, mask: np.ndarray,
         return image
     out = np.asarray(image, dtype=np.float32).copy()
     target = np.asarray(target_rgb, dtype=np.float32)
-    # Iterative offset is less destructive than z-score scaling and deals with
-    # clipping on bright/dark selected colours.
+    # Iterative offset is less destructive than z-score scaling and deals with clipping on bright/dark selected colours.
     for _ in range(3):
         region = out[m]
         delta = target - region.mean(axis=0)
@@ -1406,4 +1438,3 @@ def _append_diag_note(notes: list[str], summary: dict) -> None:
             f"остаточные отличия от оригинала {metrics.get('residual_original_fraction', 0) * 100:.1f}%; "
             f"изменения вне маски {metrics.get('changed_outside_mask', 0) * 100:.2f}%"
         )
-

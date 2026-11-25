@@ -35,7 +35,7 @@ def request_id_from_env() -> str:
 def _project_root() -> str:
     """Resolve the project root so debug_output is consistent across CWDs."""
     here = os.path.dirname(os.path.abspath(__file__))
-    return os.path.dirname(os.path.dirname(here))
+    return os.path.dirname(here)
 
 
 def cleanup_expired(base_dir: str | None = None) -> int:

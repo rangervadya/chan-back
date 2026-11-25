@@ -40,8 +40,8 @@ RUN python -m pip install -r requirements.txt
 #    --no-deps on sam2 prevents pip from reinstalling/upgrading torch from PyPI.
 #    Pinned PyPI release (not git+https) avoids cloning the full repo each build
 #    and the slow "Installing build dependencies" isolation step.
-RUN python -m pip install "huggingface-hub>=0.25.0" "hydra-core>=1.3.2" "iopath>=0.1.10" \
-    && pip install --no-deps "sam2==1.1.0"
+RUN python -m pip install "setuptools>=64" wheel "huggingface-hub>=0.25.0" "hydra-core>=1.3.2" "iopath>=0.1.10" \
+    && python -m pip install --no-deps --no-build-isolation "sam2==1.1.0"
 
 COPY app.py config.py logger.py ./
 COPY recolor ./recolor
