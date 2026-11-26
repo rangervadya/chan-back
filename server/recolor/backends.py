@@ -1,9 +1,3 @@
-"""Backend orchestration for Camelion recoloring.
-
-Cloudflare mode runs a real generative edit (Klein or explicit inpaint), then
-composites the edit inside the segmentation mask. Local recoloring is an
-explicit fallback and is reported as such.
-"""
 from __future__ import annotations
 
 import time
@@ -435,12 +429,24 @@ class CloudflareBackend(_AnalyzingMixin):
                 retryable=False,
             )
 
-        # Avoid an extra Cloudflare DETR/vision request before FLUX. The object
-        # label supplied by the client is enough for the current prompt builder.
-        label = (str(request.object_name or "").strip() or "selected object")
+        # Prefer an explicit object label supplied by the client. If the client
+        # only sends the generic "object" value, use the already configured
+        # Cloudflare vision model to identify what was tapped. The analyzer is
+        # best-effort: a vision failure must never block the recolor request.
+        label = str(request.object_name or "").strip() or "selected object"
         notes = [
             "Объект выделен локальной SAM 2; маска передаётся в FLUX через Cloudflare Workers AI."
         ]
+        generic_labels = {"", "object", "selected object", "unknown object", "объект"}
+        if label.casefold() in generic_labels:
+            detected_label, describe_notes = self._describe(request)
+            notes.extend(describe_notes)
+            if detected_label and detected_label.casefold() not in generic_labels:
+                label = detected_label
+                logger.info("cloudflare: object label resolved by vision: %s", label)
+            else:
+                label = "selected object"
+        diag.metric("object_label", label)
         prompt = build_recolor_prompt(request, label, _color_name(request))
         model_choice = str(_cfg("CLOUDFLARE_RECOLOR_MODEL", "klein")).strip().lower()
         if model_choice not in {"klein", "inpaint"}:
@@ -896,8 +902,15 @@ def build_recolor_prompt(
             "Preserve the existing fabric weave, threads, fibres, pile, stitching, "
             "seams and folds. Maintain the original weave scale, softness and "
             "textile structure. Do not invent prints, embroidery or additional "
-            "stitching."
+            "stitching. Keep the existing surface texture; do not make smooth fabric "
+            "look like velvet, satin or another fabric unless it already looks that way."
         )
+        if any(token in label.casefold() for token in ("curtain", "drapery", "штор", "занавес")):
+            material_rule += (
+                " For curtains, preserve the existing hanging direction, vertical drape, "
+                "pleats, folds, top heading, hems and the exact positions of all folds. "
+                "Do not redesign the curtain or create additional folds."
+            )
     elif material == "leather":
         material_rule = (
             "Preserve the leather's existing grain, pores, creases, natural "
@@ -1093,14 +1106,17 @@ def _hybrid_finish(
     request: RecolorRequest | None = None,
     ai_texture_influence: float = 0.12,
 ) -> np.ndarray:
-    """Apply the requested hue while retaining source geometry and material detail.
+    """Recolor the selected surface while retaining source lighting and texture.
 
-    The source photograph remains the geometric and luminance base. The AI image
-    contributes restrained chroma variation and high-frequency luminance detail
-    *inside the selection only*. This makes material grain/weave/roughness from
-    the generation visible without importing its large-scale lighting changes or
-    newly imagined object geometry. Pixels outside the binary mask are copied
-    exactly from the original image.
+    The target HEX now controls the base Lab lightness *and* chroma. The source
+    image contributes relative shading (shadows/highlights), rather than its
+    absolute brightness. This prevents a dark requested colour from becoming
+    pale merely because the original object was light.
+
+    The source photograph is the primary texture source. FLUX contributes only
+    restrained material detail; its fine texture contribution is deliberately
+    reduced for fabric and concrete, where the model tended to invent repeated
+    or blurred patterns. Pixels outside the selection remain unchanged.
     """
     m = ops.to_mask_array(mask)
     src = np.asarray(original, dtype=np.uint8)
@@ -1108,93 +1124,166 @@ def _hybrid_finish(
         return src.copy()
 
     if cv2 is None:
-        # OpenCV is required by this project for production recoloring. If it is
-        # absent, use the source-based fallback instead of inserting AI geometry.
         if request is not None:
             from .local_recolor import recolor
             return recolor(src, m, request, feather_px=feather_px)
         return src.copy()
 
+    if src.ndim != 3 or src.shape[2] != 3 or m.shape != src.shape[:2]:
+        raise ValueError(
+            f"invalid source/mask shapes: image={src.shape}, mask={m.shape}"
+        )
+
     material_key = _normalize_material(material)
-    target = np.uint8([[list(tuple(int(np.clip(c, 0, 255)) for c in target_rgb))]])
+    target_values = tuple(int(np.clip(c, 0, 255)) for c in target_rgb)
+    target = np.uint8([[list(target_values)]])
     target_lab = cv2.cvtColor(target, cv2.COLOR_RGB2LAB).astype(np.float32)[0, 0]
     source_lab = cv2.cvtColor(src, cv2.COLOR_RGB2LAB).astype(np.float32)
     base_lab = source_lab.copy()
 
-    # Rebase the selected object's chroma around the chosen color while retaining
-    # a controlled amount of source material variation. Luminance stays source-based
-    # apart from a restrained high-frequency texture detail signal from the AI result.
+    # --- 1. Target lightness + source-relative shading --------------------
+    # Center the source L channel on its mean, retain its contrast, and put
+    # that contrast around the requested target lightness. Robust clipping
+    # suppresses single-pixel specular defects without flattening real folds.
+    source_l = source_lab[..., 0][m].astype(np.float32)
+    source_l_delta = source_l - float(source_l.mean())
+    if source_l_delta.size > 8:
+        lo, hi = np.percentile(source_l_delta, (1.0, 99.0))
+        source_l_delta = np.clip(source_l_delta, lo, hi)
+        source_l_delta -= float(source_l_delta.mean())
+
+    lightness_contrast = {
+        "metal": 0.92,
+        "bronze": 0.92,
+        "wood": 0.88,
+        "leather": 0.82,
+        "fabric": 0.82,
+        "plastic": 0.72,
+        "glass": 0.10,
+        "ceramic": 0.78,
+        "concrete": 0.86,
+        "no_texture": 0.78,
+    }.get(material_key, 0.82)
+
+    # Avoid clipping all shadow or highlight detail at very dark/bright targets.
+    target_l = float(target_lab[0])
+    positive = max(0.0, float(source_l_delta.max(initial=0.0)))
+    negative = max(0.0, float(-source_l_delta.min(initial=0.0)))
+    if positive > 1e-6:
+        lightness_contrast = min(lightness_contrast, max(0.0, (255.0 - target_l) / positive))
+    if negative > 1e-6:
+        lightness_contrast = min(lightness_contrast, max(0.0, target_l / negative))
+
+    rebased_l = np.clip(target_l + source_l_delta * lightness_contrast, 0.0, 255.0)
+    # Quantile clipping can slightly move the mean. Re-centre after clipping so
+    # the average lightness stays close to the user's selected colour.
+    for _ in range(2):
+        mean_error = target_l - float(rebased_l.mean())
+        if abs(mean_error) < 0.15:
+            break
+        rebased_l = np.clip(rebased_l + mean_error, 0.0, 255.0)
+    base_lab[..., 0][m] = rebased_l
+
+    # --- 2. Target chroma + restrained material variation -----------------
     source_chroma_keep = {
         "metal": 0.24, "bronze": 0.24, "wood": 0.14, "leather": 0.13,
         "fabric": 0.15, "plastic": 0.08, "glass": 0.04,
-        "ceramic": 0.08, "concrete": 0.14, "no_texture": 0.0,
+        "ceramic": 0.08, "concrete": 0.12, "no_texture": 0.0,
     }.get(material_key, 0.10)
     for channel in (1, 2):
         values = source_lab[..., channel][m]
         if values.size == 0:
             continue
-        median = float(np.median(values))
-        deviation = source_lab[..., channel] - median
-        q = float(np.percentile(np.abs(deviation[m]), 90))
+        deviation = values - float(np.median(values))
+        q = float(np.percentile(np.abs(deviation), 90))
         if q > 0:
             deviation = np.clip(deviation, -q, q)
         base_lab[..., channel][m] = np.clip(
-            target_lab[channel] + deviation[m] * source_chroma_keep,
-            0,
-            255,
+            target_lab[channel] + deviation * source_chroma_keep,
+            0.0,
+            255.0,
         )
 
+    # --- 3. Limited FLUX texture transfer ---------------------------------
     influence = float(np.clip(ai_texture_influence, 0.0, 0.28))
-    if influence > 0 and material_key != "no_texture":
+    if influence > 0.0 and material_key != "no_texture":
         ai = np.asarray(painted_ai)
         if ai.dtype != np.uint8:
             ai = np.clip(ai, 0, 255).astype(np.uint8)
         if ai.ndim != 3 or ai.shape[2] != 3:
-            logger.warning("hybrid_finish: invalid AI image shape=%s; using source-only material detail", getattr(ai, "shape", None))
+            logger.warning(
+                "hybrid_finish: invalid AI image shape=%s; using source texture only",
+                getattr(ai, "shape", None),
+            )
             ai = None
         elif ai.shape != src.shape:
-            ai = cv2.resize(ai, (src.shape[1], src.shape[0]), interpolation=cv2.INTER_LINEAR)
+            ai = cv2.resize(
+                ai, (src.shape[1], src.shape[0]), interpolation=cv2.INTER_LINEAR
+            )
 
         if ai is not None:
             ai_lab = cv2.cvtColor(ai, cv2.COLOR_RGB2LAB).astype(np.float32)
+            influence_gain = min(1.75, influence / 0.08)
 
-            # Chroma texture: preserve the requested average hue, but give the generated
-            # material detail enough local colour variation to be visible.
-            sigma_chroma = max(0.8, min(src.shape[:2]) / 420.0)
-            ai_a = cv2.GaussianBlur(
-                ai_lab[..., 1], (0, 0), sigmaX=sigma_chroma, sigmaY=sigma_chroma
-            )
-            ai_b = cv2.GaussianBlur(
-                ai_lab[..., 2], (0, 0), sigmaX=sigma_chroma, sigmaY=sigma_chroma
-            )
+            # AI chroma variation can help retain a natural material finish,
+            # but keep it restrained for fabric/concrete to avoid coloured
+            # repetition or false mottling.
             chroma_scale = {
-                "metal": 0.34, "bronze": 0.34, "wood": 0.30, "leather": 0.38,
-                "fabric": 0.36, "plastic": 0.22, "glass": 0.10,
-                "ceramic": 0.23, "concrete": 0.32,
-            }.get(material_key, 0.22) * min(1.75, influence / 0.08)
-            for channel, smooth in ((1, ai_a), (2, ai_b)):
-                vals = smooth[m]
-                if vals.size == 0:
+                "metal": 0.34,
+                "bronze": 0.34,
+                "wood": 0.30,
+                "leather": 0.38,
+                "fabric": 0.10,
+                "plastic": 0.22,
+                "glass": 0.10,
+                "ceramic": 0.20,
+                "concrete": 0.09,
+            }.get(material_key, 0.16) * influence_gain
+
+            sigma_chroma = max(0.8, min(src.shape[:2]) / 420.0)
+            for channel in (1, 2):
+                smooth = cv2.GaussianBlur(
+                    ai_lab[..., channel], (0, 0),
+                    sigmaX=sigma_chroma, sigmaY=sigma_chroma,
+                )
+                values = smooth[m]
+                if values.size == 0:
                     continue
-                deviation = smooth - float(np.median(vals))
+                deviation = smooth - float(np.median(values))
                 q = float(np.percentile(np.abs(deviation[m]), 90))
                 if q > 0:
                     deviation = np.clip(deviation, -q, q)
                 base_lab[..., channel][m] = np.clip(
                     base_lab[..., channel][m] + deviation[m] * chroma_scale,
-                    0,
-                    255,
+                    0.0,
+                    255.0,
                 )
 
-            # Import visible AI-generated surface relief without importing its broad
-            # lighting or silhouette changes. Separate fine and medium bands: wood grain,
-            # fabric weave, leather pebble grain and concrete pores often live at different
-            # scales. The signal is centred within the selected region and capped robustly.
+            # Fine/medium luminance detail is imported only where FLUX adds
+            # useful surface character. Fabric and concrete already retain
+            # their original folds/pores through source L; importing FLUX's
+            # invented micro-patterns caused the duplicate/blurred look.
+            detail_profile = {
+                # (fine weight, mid weight, gain, maximum detail amplitude)
+                "metal": (0.50, 0.72, 0.70, 22.0),
+                "bronze": (0.50, 0.72, 0.70, 22.0),
+                "wood": (0.70, 1.00, 0.88, 27.0),  # keep the current wood result
+                "leather": (0.80, 0.82, 0.82, 24.0),
+                "fabric": (0.10, 0.08, 0.08, 6.0),
+                "plastic": (0.32, 0.42, 0.38, 14.0),
+                "glass": (0.10, 0.12, 0.10, 8.0),
+                "ceramic": (0.32, 0.42, 0.38, 14.0),
+                "concrete": (0.10, 0.10, 0.08, 6.0),
+            }
+            fine_weight, mid_weight, detail_gain, detail_clip = detail_profile.get(
+                material_key, (0.35, 0.45, 0.35, 14.0)
+            )
+
+            ai_l = ai_lab[..., 0]
             min_dim = float(min(src.shape[:2]))
             sigma_fine = max(0.8, min_dim / 750.0)
             sigma_mid = max(2.0, min_dim / 190.0)
             sigma_large = max(5.0, min_dim / 85.0)
-            ai_l = ai_lab[..., 0]
             l_fine = cv2.GaussianBlur(
                 ai_l, (0, 0), sigmaX=sigma_fine, sigmaY=sigma_fine
             )
@@ -1204,51 +1293,45 @@ def _hybrid_finish(
             l_large = cv2.GaussianBlur(
                 ai_l, (0, 0), sigmaX=sigma_large, sigmaY=sigma_large
             )
-            fine_detail = ai_l - l_fine
-            mid_detail = l_fine - l_large
-            detail_profile = {
-                # (fine-band weight, medium-band weight, overall gain, clip)
-                "metal": (0.55, 0.80, 0.78, 25.0),
-                "bronze": (0.55, 0.80, 0.78, 25.0),
-                "wood": (0.70, 1.00, 0.88, 27.0),
-                "leather": (0.85, 0.90, 0.95, 28.0),
-                "fabric": (0.95, 0.80, 0.92, 26.0),
-                "plastic": (0.48, 0.62, 0.62, 20.0),
-                "glass": (0.20, 0.22, 0.28, 12.0),
-                "ceramic": (0.50, 0.62, 0.62, 20.0),
-                "concrete": (0.85, 1.00, 0.92, 27.0),
-            }
-            fine_weight, mid_weight, detail_gain, detail_clip = detail_profile.get(
-                material_key, (0.60, 0.70, 0.68, 22.0)
-            )
-            detail_signal = fine_detail * fine_weight + mid_detail * mid_weight
+            detail_signal = (ai_l - l_fine) * fine_weight + (l_fine - l_large) * mid_weight
             detail_region = detail_signal[m]
             if detail_region.size:
-                detail_center = float(np.median(detail_region))
-                detail_signal = detail_signal - detail_center
+                detail_signal = detail_signal - float(np.median(detail_region))
                 robust_q = float(np.percentile(np.abs(detail_signal[m]), 92))
-                # Avoid amplifying isolated generated defects or edge artifacts.
-                clip_limit = min(detail_clip, max(5.0, robust_q * 1.15))
+                clip_limit = min(detail_clip, max(2.0, robust_q * 1.10))
                 detail_signal = np.clip(detail_signal, -clip_limit, clip_limit)
-                # Influence acts as a strength control. Default is intentionally stronger
-                # than before, but the output remains based on source luminance/geometry.
-                detail_gain *= min(1.75, max(0.0, influence) / 0.08)
+                detail_signal -= float(np.mean(detail_signal[m]))
+                detail_gain *= influence_gain
+                base_l_final = base_lab[..., 0][m] + detail_signal[m] * detail_gain
+                # Keep AI detail zero-mean so it does not undo the target tone.
+                base_l_final += target_l - float(base_l_final.mean())
+                base_lab[..., 0][m] = np.clip(base_l_final, 0.0, 255.0)
                 logger.info(
-                    "hybrid_finish: material=%s ai_texture_influence=%.3f detail_gain=%.3f "
+                    "hybrid_finish: material=%s ai_texture_influence=%.3f "
+                    "detail_gain=%.3f lightness_contrast=%.3f "
                     "fine_weight=%.2f mid_weight=%.2f",
-                    material_key, influence, detail_gain, fine_weight, mid_weight,
+                    material_key, influence, detail_gain, lightness_contrast,
+                    fine_weight, mid_weight,
                 )
-                original_l = source_lab[..., 0][m]
-                ai_l_detail = detail_signal[m] * detail_gain
-                base_lab[..., 0][m] = np.clip(original_l + ai_l_detail, 0, 255)
+    else:
+        logger.info(
+            "hybrid_finish: material=%s ai_texture_influence=%.3f "
+            "lightness_contrast=%.3f ai_detail=disabled",
+            material_key, influence, lightness_contrast,
+        )
 
     recolored_rgb = cv2.cvtColor(
-        np.clip(base_lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB
+        np.clip(base_lab, 0.0, 255.0).astype(np.uint8), cv2.COLOR_LAB2RGB
     )
-    out = src.copy()
-    out[m] = recolored_rgb[m]
-    return out.astype(np.uint8)
 
+    # Feather only inward from the binary selection. The feather helper returns
+    # alpha=0 outside the mask, so surrounding pixels remain bit-identical.
+    alpha = np.clip(ops.feather_mask(m, max(0.0, float(feather_px))), 0.0, 1.0)
+    out = (
+        src.astype(np.float32) * (1.0 - alpha[..., None])
+        + recolored_rgb.astype(np.float32) * alpha[..., None]
+    )
+    return np.clip(np.round(out), 0.0, 255.0).astype(np.uint8)
 
 
 def _restore_detail(painted: np.ndarray, original: np.ndarray, mask: np.ndarray,

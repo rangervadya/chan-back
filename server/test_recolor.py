@@ -1271,6 +1271,83 @@ def test_cloudflare_prompt_contains_color_and_material():
     assert "#8b5a2b" in low
 
 
+def test_hybrid_finish_uses_target_lightness_and_keeps_source_shading():
+    """Тёмный HEX не должен становиться светлым из-за яркости оригинала."""
+    import cv2
+    from recolor.backends import _hybrid_finish
+
+    h, w = 128, 144
+    yy, xx = np.mgrid[:h, :w]
+    gradient = np.clip(145 + (xx - w / 2) * 0.45 + (yy - h / 2) * 0.20, 45, 220)
+    original = np.repeat(gradient.astype(np.uint8)[..., None], 3, axis=2)
+    mask = np.zeros((h, w), dtype=bool)
+    mask[12:-12, 12:-12] = True
+    target = (93, 64, 55)  # #5D4037
+    model_output = np.full_like(original, (90, 60, 50))
+
+    result = _hybrid_finish(
+        painted_ai=model_output,
+        original=original,
+        mask=mask,
+        target_rgb=target,
+        material="fabric",
+        feather_px=0,
+        ai_texture_influence=0,
+    )
+
+    target_l = float(cv2.cvtColor(np.uint8([[target]]), cv2.COLOR_RGB2LAB)[0, 0, 0])
+    source_l = cv2.cvtColor(original, cv2.COLOR_RGB2LAB)[..., 0][mask].astype(float)
+    result_l = cv2.cvtColor(result, cv2.COLOR_RGB2LAB)[..., 0][mask].astype(float)
+    assert abs(float(result_l.mean()) - target_l) < 2.0
+    assert float(np.corrcoef(source_l, result_l)[0, 1]) > 0.90
+    assert np.array_equal(result[~mask], original[~mask])
+
+
+def test_hybrid_finish_reduces_generated_pattern_for_fabric_and_concrete():
+    """AI-сетка не должна заменять собственную фактуру ткани/бетона."""
+    from recolor.backends import _hybrid_finish
+
+    h, w = 128, 144
+    yy, xx = np.mgrid[:h, :w]
+    gradient = np.clip(120 + (xx - w / 2) * 0.4 + (yy - h / 2) * 0.15, 50, 200)
+    original = np.repeat(gradient.astype(np.uint8)[..., None], 3, axis=2)
+    mask = np.zeros((h, w), dtype=bool)
+    mask[10:-10, 10:-10] = True
+    checker = (((xx // 2 + yy // 2) % 2) * 70).astype(np.uint8)
+    model_output = np.stack((70 + checker, 55 + checker, 45 + checker), axis=-1).astype(np.uint8)
+
+    source_l = original[..., 0][mask].astype(float)
+    source_l -= source_l.mean()
+    source_rms = float(np.sqrt(np.mean(source_l ** 2)))
+
+    for material in ("fabric", "concrete"):
+        result = _hybrid_finish(
+            painted_ai=model_output,
+            original=original,
+            mask=mask,
+            target_rgb=(93, 64, 55),
+            material=material,
+            feather_px=0,
+            ai_texture_influence=0.18,
+        )
+        result_l = result[..., 0][mask].astype(float)
+        result_l -= result_l.mean()
+        result_rms = float(np.sqrt(np.mean(result_l ** 2)))
+        # The source has a broad lighting gradient; the artificial 2px grid
+        # should not multiply its contrast by a large factor.
+        assert result_rms < source_rms * 1.35, (material, source_rms, result_rms)
+
+
+def test_fabric_prompt_mentions_curtain_geometry():
+    from recolor.backends import build_recolor_prompt
+
+    prompt = build_recolor_prompt(_room_request(material="fabric"), "curtains", "green")
+    low = prompt.lower()
+    assert "curtains" in low
+    assert "vertical drape" in low
+    assert "pleats" in low
+
+
 def test_recolor_klein_is_explicit_flux_method():
     """Клиент отдаёт публичный метод FLUX и не подменяет модель молча."""
     from recolor.cloudflare_ai import CloudflareAI

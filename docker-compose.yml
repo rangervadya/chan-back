@@ -1,11 +1,3 @@
-# Docker Compose v2+
-# Использование:
-#   docker compose config
-#   docker compose build
-#   docker compose up -d
-#   docker compose logs -f server
-#   docker compose down
-
 services:
   server:
     build:
