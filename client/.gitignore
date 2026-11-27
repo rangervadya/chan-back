@@ -66,3 +66,4 @@ MobileSAM/pyvenv.cfg
 
 
 .envrun_local.sh
+.env

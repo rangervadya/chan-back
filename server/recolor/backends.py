@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import re
 
 import numpy as np
 
@@ -446,8 +447,10 @@ class CloudflareBackend(_AnalyzingMixin):
                 logger.info("cloudflare: object label resolved by vision: %s", label)
             else:
                 label = "selected object"
+        label = _normalize_object_label(label)
         diag.metric("object_label", label)
-        prompt = build_recolor_prompt(request, label, _color_name(request))
+        color_name = _color_name(request)
+        prompt = build_recolor_prompt(request, label, color_name)
         model_choice = str(_cfg("CLOUDFLARE_RECOLOR_MODEL", "klein")).strip().lower()
         if model_choice not in {"klein", "inpaint"}:
             logger.warning("Неподдерживаемый CLOUDFLARE_RECOLOR_MODEL=%r; использую klein", model_choice)
@@ -460,14 +463,32 @@ class CloudflareBackend(_AnalyzingMixin):
         logger.info("Cloudflare generation: backend=%s model=%s mask=%.2f%%",
                     model_choice, model_name, float(mask.mean()) * 100)
         logger.info("cloudflare: prompt built — label=%s color_name=%s prompt=%s",
-                    label, _color_name(request), prompt)
+                    label, color_name, prompt)
         notes.append(f"prompt: {prompt}")
+
+        # Klein only accepts small reference images. Give it a close crop around
+        # the selected object instead of shrinking the entire phone photograph.
+        # The crop is expanded back to the original canvas before validation and
+        # local compositing, so the public API/result dimensions do not change.
+        generation_image, generation_mask, generation_box = image, mask, None
+        if model_choice == "klein":
+            generation_image, generation_mask, generation_box = _crop_for_generation(image, mask)
+            diag.metric("generation_crop_box", list(generation_box) if generation_box else None)
+            diag.metric("generation_crop_size", list(generation_image.shape[:2]))
+            diag.capture("03_crop", generation_image, note="увеличенный crop выбранного объекта для FLUX")
+            diag.capture("03_crop_mask", generation_mask, note="маска, обрезанная в тех же координатах")
+        else:
+            diag.capture("03_crop", _crop_for_diag(image, mask), note="crop вокруг выбранного объекта")
+            diag.metric("crop_size", list(_crop_for_diag(image, mask).shape[:2]))
 
         t_gen = time.monotonic()
         try:
             painted = self._generate_recolor(
                 request, mask, prompt, model_choice,
                 attempts=int(_cfg("CLOUDFLARE_KLEIN_ATTEMPTS", 2)), diag=diag,
+                generation_image=generation_image,
+                generation_mask=generation_mask,
+                generation_box=generation_box,
             )
         except Exception as exc:  # noqa: BLE001
             notes.append(f"ГЕНЕРАЦИЯ НЕ ВЫПОЛНЕНА ({model_choice}, {model_name}): {exc}")
@@ -479,9 +500,7 @@ class CloudflareBackend(_AnalyzingMixin):
         gen_time = time.monotonic() - t_gen
         logger.info("cloudflare: generation done in %.3fs", gen_time)
 
-        diag.capture("03_crop", _crop_for_diag(image, mask), note="crop вокруг выбранного объекта")
-        diag.metric("crop_size", list(_crop_for_diag(image, mask).shape[:2]))
-        diag.capture("04_model_output", painted, note="ответ генеративной модели до композиции")
+        diag.capture("04_model_output", painted, note="ответ генеративной модели на исходном холсте до композиции")
         diag.metric("model_output_shape", list(painted.shape[:2]))
         coverage_issue = _validate_pixel_coverage(
             painted, image, mask, request.target_rgb, _normalize_material(request.material)
@@ -516,7 +535,10 @@ class CloudflareBackend(_AnalyzingMixin):
 
     def _generate_recolor(self, request: RecolorRequest, mask: np.ndarray, prompt: str,
                           recolor_model: str, attempts: int | None = None,
-                          diag: DiagnosticCollector | None = None) -> np.ndarray:
+                          diag: DiagnosticCollector | None = None,
+                          generation_image: np.ndarray | None = None,
+                          generation_mask: np.ndarray | None = None,
+                          generation_box: tuple[int, int, int, int] | None = None) -> np.ndarray:
         if attempts is None:
             attempts = int(_cfg("CLOUDFLARE_KLEIN_ATTEMPTS", 2))
         attempts = max(1, min(int(attempts), 3))
@@ -536,10 +558,55 @@ class CloudflareBackend(_AnalyzingMixin):
                         size=int(_cfg("CLOUDFLARE_INPAINT_SIZE", 1024)), seed=seed,
                     )
                 else:
-                    painted = self.client.recolor_klein(
-                        request.image_rgb, mask, prompt=prompt,
-                        size=int(_cfg("CLOUDFLARE_KLEIN_SIZE", 768)), seed=seed,
+                    gen_image = np.asarray(
+                        generation_image if generation_image is not None else request.image_rgb,
+                        dtype=np.uint8,
                     )
+                    gen_mask = ops.to_mask_array(
+                        generation_mask if generation_mask is not None else mask
+                    )
+                    configured_guidance = getattr(self.client, "klein_guidance", 3.5)
+                    guidance = float(np.clip(
+                        getattr(request, "guidance_scale", configured_guidance),
+                        1.0,
+                        20.0,
+                    ))
+                    requested_steps = getattr(request, "num_inference_steps", None)
+                    logger.info(
+                        "cloudflare: Klein guidance=%.2f; request_steps=%s ignored (distilled model uses fixed 4 steps)",
+                        guidance, requested_steps,
+                    )
+                    generated = self.client.recolor_klein(
+                        gen_image, gen_mask, prompt=prompt,
+                        size=int(_cfg("CLOUDFLARE_KLEIN_SIZE", 768)), seed=seed,
+                        guidance=guidance,
+                    )
+                    generated = np.asarray(generated, dtype=np.uint8)
+                    if generated.shape[:2] != gen_image.shape[:2]:
+                        if cv2 is not None:
+                            generated = cv2.resize(
+                                generated, (gen_image.shape[1], gen_image.shape[0]),
+                                interpolation=cv2.INTER_LANCZOS4,
+                            )
+                        else:
+                            from PIL import Image
+                            generated = np.asarray(Image.fromarray(generated).resize(
+                                (gen_image.shape[1], gen_image.shape[0]), Image.Resampling.LANCZOS
+                            ))
+                    if diag is not None and generation_box is not None:
+                        diag.capture("04_model_output_crop", generated,
+                                     note="необработанный FLUX-ответ только для crop объекта")
+                    if generation_box is not None:
+                        x1, y1, x2, y2 = generation_box
+                        painted = np.asarray(request.image_rgb, dtype=np.uint8).copy()
+                        if (y2 - y1, x2 - x1) != generated.shape[:2]:
+                            raise ValueError(
+                                "Klein crop result shape mismatch: "
+                                f"crop={(y2-y1, x2-x1)}, generated={generated.shape[:2]}"
+                            )
+                        painted[y1:y2, x1:x2] = generated
+                    else:
+                        painted = generated
             except Exception as exc:  # noqa: BLE001
                 last = exc
                 logger.warning("Cloudflare %s attempt %d/%d: %s", recolor_model, attempt + 1, attempts, exc)
@@ -970,17 +1037,22 @@ def build_recolor_prompt(
     prompt = (
         "PHOTOREALISTIC OBJECT RECOLORING. Edit the original photograph, not a "
         "newly created scene.\n\n"
-        "REFERENCE IMAGES: input_image_0 is the original photograph. "
-        "input_image_1 is a binary selection reference: white indicates the "
-        "selected surface and black indicates areas intended to remain unchanged. "
-        "Use the second image only to understand the selected region; do not "
-        "reproduce the selection map in the result.\n\n"
+        "REFERENCE IMAGES: input_image_0 is the original photo crop, framed around "
+        "the selected object while retaining a little surrounding context. "
+        "input_image_1 is the matching black-and-white selection guide: every white "
+        "region marks a surface that must receive the new colour; black regions are "
+        "not selected. Treat this as a region guide, not as image content. Do not "
+        "leave original-coloured islands on any white selected part. Do not reproduce "
+        "the black-and-white guide in the result.\n\n"
         "COLOR EDIT: Recolor the selected surface of the "
         f"{label} to {color}. Target color: HEX {hex_color}, RGB {rgb}. "
-        "Make the requested hue clearly recognizable while preserving realistic "
-        "brightness variation, shadows, highlights and reflections. The result "
-        "must look like the material itself has changed color, not like a flat "
-        "digital paint overlay.\n\n"
+        "Apply the new colour consistently to all visible surfaces marked white "
+        "in the selection guide, including rims, lips, edges and separate parts "
+        "that belong to the same selected object. Do not retain the old surface "
+        "colour on selected parts. Keep the requested hue clearly recognizable "
+        "while preserving realistic brightness variation, shadows, highlights "
+        "and reflections. The result must look like the material itself has changed "
+        "colour, not like a flat digital paint overlay.\n\n"
         f"MATERIAL CHARACTER: {material_rule}\n\n"
         "OBJECT AND SCENE PRESERVATION: Keep the same physical object, identity, "
         "silhouette, proportions, geometry, components, joints, edges, seams, "
@@ -1186,9 +1258,9 @@ def _hybrid_finish(
 
     # --- 2. Target chroma + restrained material variation -----------------
     source_chroma_keep = {
-        "metal": 0.24, "bronze": 0.24, "wood": 0.14, "leather": 0.13,
+        "metal": 0.08, "bronze": 0.12, "wood": 0.14, "leather": 0.13,
         "fabric": 0.15, "plastic": 0.08, "glass": 0.04,
-        "ceramic": 0.08, "concrete": 0.12, "no_texture": 0.0,
+        "ceramic": 0.05, "concrete": 0.12, "no_texture": 0.0,
     }.get(material_key, 0.10)
     for channel in (1, 2):
         values = source_lab[..., channel][m]
@@ -1229,14 +1301,14 @@ def _hybrid_finish(
             # but keep it restrained for fabric/concrete to avoid coloured
             # repetition or false mottling.
             chroma_scale = {
-                "metal": 0.34,
-                "bronze": 0.34,
+                "metal": 0.12,
+                "bronze": 0.16,
                 "wood": 0.30,
                 "leather": 0.38,
                 "fabric": 0.10,
                 "plastic": 0.22,
                 "glass": 0.10,
-                "ceramic": 0.20,
+                "ceramic": 0.08,
                 "concrete": 0.09,
             }.get(material_key, 0.16) * influence_gain
 
@@ -1476,6 +1548,63 @@ def _overlay_mask(image: np.ndarray, mask: np.ndarray,
     overlay = image.copy()
     overlay[m] = color
     return cv2.addWeighted(overlay, alpha, image, 1.0 - alpha, 0)
+
+
+def _normalize_object_label(value: str) -> str:
+    """Convert Vision sentence fragments to a clean noun phrase for prompts."""
+    label = re.sub(r"\s+", " ", str(value or "").replace("\n", " ")).strip()
+    label = re.sub(
+        r"^(?:(?:the\s+)?object\s+is\s+|object\s*:\s*)",
+        "",
+        label,
+        flags=re.IGNORECASE,
+    )
+    label = re.sub(r"^(?:the|a|an)\s+", "", label, flags=re.IGNORECASE)
+    label = re.sub(r"^is\s+(?:a|an|the)\s+", "", label, flags=re.IGNORECASE)
+    label = label.strip(" \t.,;:")[:80]
+    return label or "selected object"
+
+
+def _crop_for_generation(
+    image: np.ndarray,
+    mask: np.ndarray,
+    padding_ratio: float = 0.14,
+    min_padding: int = 24,
+) -> tuple[np.ndarray, np.ndarray, tuple[int, int, int, int] | None]:
+    """Return a padded object crop and the mask in matching local coordinates.
+
+    Padding is proportional to the object size so the model sees the complete
+    silhouette plus a little context. The crop is used only for Klein references;
+    final validation and compositing still use the full-size source and mask.
+    """
+    src = np.asarray(image, dtype=np.uint8)
+    m = ops.to_mask_array(mask)
+    if src.ndim != 3 or src.shape[2] != 3 or m.shape != src.shape[:2]:
+        raise ValueError(f"invalid generation crop inputs: image={src.shape}, mask={m.shape}")
+    box = ops.bbox(m)
+    if box is None:
+        return src, m, None
+
+    x1, y1, x2, y2 = box
+    object_w, object_h = x2 - x1, y2 - y1
+    pad = max(int(min_padding), int(round(max(object_w, object_h) * padding_ratio)))
+    height, width = src.shape[:2]
+    left = max(0, x1 - pad)
+    top = max(0, y1 - pad)
+    right = min(width, x2 + pad)
+    bottom = min(height, y2 + pad)
+
+    # A crop that covers almost the entire source offers no meaningful zoom and
+    # can add unnecessary resampling; in that case keep the whole frame.
+    crop_area = max(1, (right - left) * (bottom - top))
+    if crop_area >= src.shape[0] * src.shape[1] * 0.94:
+        return src, m, None
+
+    return (
+        src[top:bottom, left:right].copy(),
+        m[top:bottom, left:right].copy(),
+        (left, top, right, bottom),
+    )
 
 
 def _crop_for_diag(image: np.ndarray, mask: np.ndarray, pad: int = 8) -> np.ndarray:

@@ -97,7 +97,14 @@ class DiagnosticCollector:
         if not self.enabled:
             return
         arr = np.asarray(image)
-        if arr.dtype != np.uint8:
+        # Binary segmentation masks must be saved as 0/255, not 0/1;
+        # otherwise image viewers display a valid mask as almost black.
+        if arr.ndim == 2 and (
+            arr.dtype == np.bool_
+            or (arr.size and arr.dtype.kind in "ui" and int(arr.max()) <= 1)
+        ):
+            arr = (arr > 0).astype(np.uint8) * 255
+        elif arr.dtype != np.uint8:
             arr = np.clip(arr, 0, 255).astype(np.uint8)
         if arr.ndim == 3 and arr.shape[2] == 3:
             display = arr

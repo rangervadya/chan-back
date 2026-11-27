@@ -278,6 +278,47 @@ _EXACT_COLOR_NAMES = {
     "stainless_steel", "bronze",
 }
 
+def get_color_hex_name(hex_color: int) -> str:
+    """Return a readable English name for a 24-bit RGB colour."""
+    value = int(hex_color)
+    if not 0 <= value <= 0xFFFFFF:
+        raise ValueError("HEX colour must be between 0x000000 and 0xFFFFFF")
+    r = (value >> 16) & 0xFF
+    g = (value >> 8) & 0xFF
+    b = value & 0xFF
+    mx, mn = max(r, g, b), min(r, g, b)
+    saturation = 0.0 if mx == 0 else (mx - mn) / mx
+
+    if saturation < 0.12:
+        brightness = mx / 255.0
+        if (r, g, b) in _EXACT_METAL_GRAYS:
+            return _EXACT_METAL_GRAYS[(r, g, b)]
+        if (r, g, b) in _EXACT_GRAYS:
+            return _EXACT_GRAYS[(r, g, b)]
+        for threshold, name in _GRAY_COLORS:
+            if brightness >= threshold:
+                return name
+        return "black"
+
+    best_name = _CSS_NAMED_COLORS[0][1]
+    best_dist = float("inf")
+    for (cr, cg, cb), name in _CSS_NAMED_COLORS:
+        dist = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2
+        if dist < best_dist:
+            best_dist, best_name = dist, name
+
+    if best_name in _EXACT_COLOR_NAMES or best_dist < 2500:
+        return best_name
+    brightness = mx / 255.0
+    if brightness < 0.30:
+        return "very dark " + best_name
+    if brightness < 0.45:
+        return "dark " + best_name
+    if brightness > 0.80:
+        return "bright " + best_name
+    return best_name
+
+
 # ---------- AI backend configuration ----------
 AI_BACKEND = os.getenv("AI_BACKEND", "sam2-local").strip().lower()
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")

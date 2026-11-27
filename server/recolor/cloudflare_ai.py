@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import struct
 from typing import Any
 
@@ -340,7 +341,8 @@ class CloudflareAI:
         return best
 
     def recolor_klein(self, image_rgb: np.ndarray, mask: np.ndarray, prompt: str,
-                      size: int = 1024, seed: int | None = None) -> np.ndarray:
+                      size: int = 1024, seed: int | None = None,
+                      guidance: float | None = None) -> np.ndarray:
         """Call Cloudflare FLUX.2 Klein with the documented reference-image fields.
 
         Workers AI Klein supports up to four reference images named
@@ -389,15 +391,19 @@ class CloudflareAI:
             "width": str(out_w),
             "height": str(out_h),
             "seed": str(seed or 0),
-            "guidance": str(self.klein_guidance),
+            # The request value takes precedence; the configured value remains
+            # a fallback for older callers that do not provide guidance.
+            "guidance": str(float(self.klein_guidance if guidance is None else guidance)),
         }
         files = {
             "input_image_0": ("input_image_0.png", img_bytes, "image/png"),
             "input_image_1": ("input_image_1_mask.png", mask_bytes, "image/png"),
         }
         logger.info(
-            "cloudflare: Klein request source=%dx%d mask=%dpx input_ref=%dx%d mask_ref=%dx%d output=%dx%d",
+            "cloudflare: Klein request source=%dx%d mask=%dpx input_ref=%dx%d mask_ref=%dx%d "
+            "output=%dx%d guidance=%.2f fixed_steps=4",
             w, h, int(m.sum()), in_w, in_h, in_w, in_h, out_w, out_h,
+            float(self.klein_guidance if guidance is None else guidance),
         )
         result = self._run_multipart(self.klein_model, fields, files)
         return _decode_image_result(result, img.shape)
@@ -536,15 +542,26 @@ def _scale_box(xmin: float, ymin: float, xmax: float, ymax: float, inv: float
 
 
 def _clean_label(text: str) -> str:
-    text = text.strip().strip("```").strip()
-    text = text.replace("\n", " ").strip()
+    """Normalize short Vision descriptions into a noun phrase for prompts."""
+    text = str(text or "").strip().strip("`").replace("\n", " ")
+    text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return ""
-    low = text.lower()
-    for token in ("the ", "a ", "an ", "object", "item", "thing"):
-        if low.startswith(token):
-            text = text[len(token):].strip()
-    return text
+
+    # Vision sometimes answers with a sentence ("Object is a brown vase.")
+    # rather than the requested noun phrase. Remove the sentence scaffolding
+    # without deleting the actual object description.
+    text = re.sub(
+        r"^(?:(?:the\s+)?object\s+is\s+|object\s*:\s*)",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"^(?:the|a|an)\s+", "", text, flags=re.IGNORECASE)
+    text = text.strip(" \t.,;:")
+    if text.casefold() in {"object", "item", "thing", "selected object", "unknown object"}:
+        return ""
+    return text[:80]
 
 
 def ops_bbox_size(mask: np.ndarray) -> tuple[int, int]:
