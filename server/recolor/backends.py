@@ -567,7 +567,7 @@ class CloudflareBackend(_AnalyzingMixin):
                     painted = self.client.inpaint(
                         request.image_rgb, mask, prompt=prompt,
                         negative_prompt=("do not change background or geometry; no extra objects; "
-                                         "preserve original perspective and realistic texture"),
+                                         "preserve original perspective; no unrealistic surface artifacts"),
                         strength=float(_cfg("CLOUDFLARE_INPAINT_STRENGTH", 0.82)),
                         num_steps=int(_cfg("CLOUDFLARE_INPAINT_STEPS", 20)),
                         guidance=float(_cfg("CLOUDFLARE_INPAINT_GUIDANCE", 7.5)),
@@ -923,205 +923,84 @@ def _color_name(request: RecolorRequest) -> str:
     return hex_code
 
 
+# Material is the requested surface finish, not an assumed source material.
+_TARGET_FINISH = {
+    "wood": "wood veneer with clearly visible natural directional wood grain, fine pores and subtle tonal variation; replace the old weave or finish",
+    "leather": "leather with clearly visible fine irregular pebbled grain, natural pores and soft leather sheen; replace the old weave or finish",
+    "fabric": "textile with fine visible woven threads, realistic fiber texture and soft diffuse sheen; replace incompatible old surface texture",
+    "metal": "metal with subtle brushed microtexture and physically plausible metallic reflections; replace incompatible old surface texture",
+    "bronze": "bronze metal with fine metallic microtexture and realistic warm specular reflections; replace incompatible old surface texture",
+    "plastic": "smooth molded plastic with fine surface finish and soft specular highlights; replace incompatible old surface texture",
+    "ceramic": "ceramic with a smooth glaze and subtle natural ceramic microtexture; replace incompatible old surface texture",
+    "concrete": "concrete with fine mineral aggregate, subtle pores and matte roughness; replace incompatible old surface texture",
+    "glass": "a tinted glass-like finish with realistic glass reflections and edge highlights; preserve existing transparency where present, do not invent hidden scenery",
+    "no_texture": "smooth uniform matte finish without visible grain, weave, pores or surface pattern; keep realistic shading and relief",
+}
+
+
+def _material_finish_instruction(request: RecolorRequest) -> str:
+    material = _normalize_material(getattr(request, "material", "object"))
+    finish = _TARGET_FINISH.get(material)
+    if finish is None:
+        return "Change color only; preserve the source material and its existing texture."
+    rule = (
+        f"TARGET MATERIAL: {material}. Apply a visibly recognizable {finish}. "
+        "If the original material is different, replace its surface appearance with the requested finish. "
+        "If it already matches, retain its natural detail and recolor it. "
+        "The material change is a surface treatment, not a change in object shape. "
+        "Follow the existing surface perspective, curvature and folds; keep texture scale consistent. "
+        "Do not merely tint the original material."
+    )
+    if material in {"metal", "bronze"} and bool(getattr(request, "patina", False)):
+        rule += " Add subtle physically plausible aged-metal patina, without damage or invented corrosion."
+    return rule
+
+
 def build_recolor_prompt(
     request: RecolorRequest,
     object_label: str,
     color_name: str,
 ) -> str:
-    """Build a concise, material-aware prompt for FLUX.2 Klein.
-
-    The prompt asks the model to recolor the existing surface, preserve visible
-    source details, and avoid inventing material features that are not present.
-    The selection image is described as a visual reference, not as a native
-    inpainting mask; final mask enforcement remains the responsibility of the
-    existing local compositing stage.
-    """
+    """Apply the requested material appearance and color without changing geometry."""
     material = _normalize_material(getattr(request, "material", "object"))
-
-    # Resolve the requested RGB first so HEX and RGB in the prompt cannot drift
-    # apart when optional request fields are absent or inconsistent.
     try:
-        rgb_source = getattr(request, "target_rgb", None)
-        if rgb_source is None:
-            rgb_source = (
-                request.color_r,
-                request.color_g,
-                request.color_b,
-            )
-        rgb_values = tuple(int(np.clip(int(v), 0, 255)) for v in rgb_source)
-        if len(rgb_values) != 3:
-            raise ValueError("RGB color must contain exactly three channels")
-        rgb = rgb_values
+        rgb = tuple(int(np.clip(int(v), 0, 255)) for v in request.target_rgb)
+        if len(rgb) != 3:
+            raise ValueError("RGB must have three channels")
     except (AttributeError, TypeError, ValueError):
         rgb = (128, 128, 128)
-        logger.warning("build_recolor_prompt: invalid target RGB; using neutral fallback")
-
     hex_color = "#{:02X}{:02X}{:02X}".format(*rgb)
     color = " ".join(str(color_name or hex_color).split())[:64]
-
-    label = " ".join(str(object_label or "").replace("\n", " ").split())[:80]
-    if label.lower() in {"", "object", "selected object", "unknown object"}:
-        label = (
-            f"{material} object"
-            if material not in {"", "object"}
-            else "selected object"
-        )
-
-    # These rules describe how to preserve the source material. They deliberately
-    # avoid demanding that features be added when they are absent in the photo.
-    if material == "no_texture":
-        material_rule = (
-            "Preserve the original smooth, uniform surface and its existing matte "
-            "or glossy finish. Do not add grain, pores, weave, scratches, patterns "
-            "or other surface details."
-        )
-    elif material == "wood":
-        material_rule = (
-            "Preserve the existing wood grain direction, scale and natural tonal "
-            "variation. Retain visible growth rings, knots, pores, scratches and "
-            "worn edges only where they already exist in the source. Keep natural "
-            "lighter and darker grain variation under the new hue. Do not invent "
-            "knots, cracks or repeating patterns."
-        )
-    elif material == "fabric":
-        material_rule = (
-            "Preserve the existing fabric weave, threads, fibres, pile, stitching, "
-            "seams and folds. Maintain the original weave scale, softness and "
-            "textile structure. Do not invent prints, embroidery or additional "
-            "stitching. Keep the existing surface texture; do not make smooth fabric "
-            "look like velvet, satin or another fabric unless it already looks that way."
-        )
-        if any(token in label.casefold() for token in ("curtain", "drapery", "штор", "занавес")):
-            material_rule += (
-                " For curtains, preserve the existing hanging direction, vertical drape, "
-                "pleats, folds, top heading, hems and the exact positions of all folds. "
-                "Do not redesign the curtain or create additional folds."
-            )
-    elif material == "leather":
-        material_rule = (
-            "Preserve the leather's existing grain, pores, creases, natural "
-            "irregularities, edge wear and stitching where visible. Maintain the "
-            "original grain scale and natural sheen. Do not add artificial bumps, "
-            "scratches, seams or decorative details."
-        )
-    elif material == "glass":
-        material_rule = (
-            "Preserve the original transparency, refraction, reflections and edge "
-            "highlights. Apply the requested tint to the glass surface only. Keep "
-            "the original scene visible through the glass. Do not turn transparent "
-            "glass into opaque plastic."
-        )
-    elif material == "bronze":
-        material_rule = (
-            "Preserve the original bronze finish, reflections, surface relief and "
-            "existing patina. Retain natural variations in brightness and metallic "
-            "highlights. Do not invent corrosion, dents or decorative details."
-        )
-    elif material == "metal" or material in _METALLIC_VARIANTS:
-        material_rule = (
-            "Preserve the original metal finish, whether brushed, polished, matte "
-            "or reflective. Maintain existing directional highlights, reflections, "
-            "specular areas, scratches and wear. Do not turn metal into flat matte "
-            "paint or invent engravings, dents or scratches."
-        )
-    elif material == "plastic":
-        material_rule = (
-            "Preserve the original plastic finish, whether matte, glossy or "
-            "semi-gloss. Maintain existing molded transitions, edge highlights, "
-            "reflections and subtle surface texture. Do not introduce artificial "
-            "grain, scratches or a different surface finish."
-        )
-    elif material == "ceramic":
-        material_rule = (
-            "Preserve the original ceramic finish, whether glazed or unglazed. "
-            "Maintain existing glaze highlights, reflections, pores and small "
-            "imperfections only where visible. Do not invent decorative patterns "
-            "or cracks."
-        )
-    elif material == "concrete":
-        material_rule = (
-            "Preserve the existing concrete texture, including visible aggregate, "
-            "pores, pits, roughness and small chips. Maintain the original scale "
-            "and distribution of these details. Do not invent large cracks, "
-            "damage or repeating textures."
-        )
-    else:
-        material_rule = (
-            "Preserve the source material's existing surface character, roughness, "
-            "texture, reflections and natural wear. Maintain the original scale "
-            "and appearance of visible details. Do not invent new material features "
-            "or patterns."
-        )
-
+    label = " ".join(str(object_label or "selected surface").split())[:80]
+    if label.casefold() in {"object", "unknown object", "selected object"}:
+        label = "selected surface"
     prompt = (
-        "PHOTOREALISTIC OBJECT RECOLORING. Edit the original photograph, not a "
-        "newly created scene.\n\n"
-        "REFERENCE IMAGES: input_image_0 is the original photo crop, framed around "
-        "the selected object while retaining a little surrounding context. "
-        "input_image_1 is the matching black-and-white selection guide: every white "
-        "region marks a surface that must receive the new colour; black regions are "
-        "not selected. Treat this as a region guide, not as image content. Do not "
-        "leave original-coloured islands on any white selected part. Do not reproduce "
-        "the black-and-white guide in the result.\n\n"
-        "COLOR EDIT: Recolor the selected surface of the "
-        f"{label} to {color}. Target color: HEX {hex_color}, RGB {rgb}. "
-        "Apply the new colour consistently to all visible surfaces marked white "
-        "in the selection guide, including rims, lips, edges and separate parts "
-        "that belong to the same selected object. Do not retain the old surface "
-        "colour on selected parts. Keep the requested hue clearly recognizable "
-        "while preserving realistic brightness variation, shadows, highlights "
-        "and reflections. The result must look like the material itself has changed "
-        "colour, not like a flat digital paint overlay.\n\n"
-        f"MATERIAL CHARACTER: {material_rule}\n\n"
-        "OBJECT AND SCENE PRESERVATION: Keep the same physical object, identity, "
-        "silhouette, proportions, geometry, components, joints, edges, seams, "
-        "accessories, position, orientation, camera angle and perspective. "
-        "Preserve the original lighting direction, shadows, highlights and "
-        "surface relief. Do not add, remove, redesign or reshape any object. "
-        "Do not invent texture, patterns, lettering, logos, seams, scratches "
-        "or decorative details. Do not change the background or unselected "
-        "objects. Preserve the original photograph and its composition.\n\n"
-        "PRIORITY: accurate target hue, preservation of the source material's "
-        "visible characteristics, preservation of object geometry and preservation "
-        "of the original scene."
+        "Edit the original photograph input_image_0. input_image_1 is the matching black-and-white "
+        "spatial selection guide, not image content. White marks the entire editable surface; black stays unchanged. "
+        f"Apply the target color {color} ({hex_color}, RGB {rgb}) throughout the white selected region. "
+        f"Object context: {label}. The selection guide takes priority over the object name. "
+        f"{_material_finish_instruction(request)} "
+        "Preserve the original silhouette, proportions, perspective, seams, folds, lighting direction and shadows. "
+        "Keep logos, lettering, hardware and unselected objects intact. "
+        "Allow material-appropriate highlights and microtexture, but do not invent new objects or alter geometry. "
+        "Return the photorealistic edited photo, not the guide."
     )
-
-    if (
-        (material in {"metal", "bronze"} or material in _METALLIC_VARIANTS)
-        and bool(getattr(request, "patina", False))
-    ):
-        prompt += (
-            "\n\nPATINA: Apply only a subtle, physically plausible aged-metal "
-            "patina that follows the existing surface relief. Preserve the "
-            "original metal structure, reflections, geometry and engraved "
-            "details. Do not create artificial corrosion or damage."
-        )
-
-    logger.info(
-        "build_recolor_prompt: material=%s color=%s object_label=%s prompt_len=%d",
-        material, color, label, len(prompt),
-    )
+    if any(token in label.casefold() for token in ("curtain", "drapery", "штор", "занавес")):
+        prompt += " Preserve the existing vertical drape, pleats, hems and positions of all folds."
+    logger.info("build_recolor_prompt: material=%s color=%s object_label=%s prompt_len=%d",
+                material, color, label, len(prompt))
     return prompt
 
 
 def _surface_recolor_prompt(request: RecolorRequest, retry: bool = False) -> str:
-    """Mask-first instructions, without guessing the selected object's identity."""
-    rgb = tuple(int(v) for v in request.target_rgb)
-    hex_color = "#{:02X}{:02X}{:02X}".format(*rgb)
-    color = _color_name(request)
-    prompt = (
-        "Edit reference photo input_image_0. Reference input_image_1 is its "
-        "black-and-white spatial selection guide, not a photo or a texture. "
-        f"Change the existing surface throughout the white selected region to {color} ({hex_color}). "
-        "Cover the whole selected surface, including regions extending beyond the frame; "
-        "do not limit the edit to a small recognizable object or accessory. "
-        "Keep every black unselected region unchanged. Preserve the original material, "
-        "texture, geometry, perspective, lighting, shadows and highlights. "
-        "Keep existing lettering, logos, seams and hardware recognizable. "
-        "Do not add or redesign anything. Return the edited photograph, not the mask."
+    """Mask-first prompt for large surfaces and retries, retaining target material."""
+    prompt = build_recolor_prompt(request, "selected surface", _color_name(request))
+    prompt += (
+        " Cover the whole white region, including surfaces extending beyond the frame; "
+        "do not limit the edit to a small recognizable object or accessory."
     )
     if retry:
-        prompt += " The primary edit is the visible color change across the entire white region, not a small detail."
+        prompt += " Prioritize the requested color and surface finish across the entire white region, not a small detail."
     return prompt
 
 
