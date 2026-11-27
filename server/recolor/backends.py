@@ -519,15 +519,42 @@ class CloudflareBackend(_AnalyzingMixin):
         if coverage_issue:
             notes.append(f"диагностика покрытия: {coverage_issue}")
 
+        # V7: optional, bounded calibration of already edited colour only.
+        # Keep raw stage 04 and V5 compositing unchanged for easy A/B diagnosis.
+        calibrated = painted
+        if model_choice == "klein" and cv2 is not None:
+            from .color_accuracy import calibrate_color, texture_diagnostics
+            import os
+            mode = os.getenv("CHAMELION_COLOR_CALIBRATION", "1").strip().lower()
+            strength = 0.0 if mode in {"0", "false", "off", "no"} else 0.65
+            if float(_cfg("CLOUDFLARE_AI_TEXTURE_INFLUENCE", 0.18)) <= 0:
+                strength = 0.0
+            try:
+                calibrated, calibration = calibrate_color(
+                    painted, image, mask, request.target_rgb,
+                    _normalize_material(request.material), strength=strength,
+                )
+            except Exception as exc:  # calibration must not lose a valid FLUX result
+                logger.warning("V7 calibration skipped: %s", exc)
+                calibrated = painted
+                calibration = {"status": "error_fallback_v6"}
+            diag.metric("color_calibration_v7", calibration)
+            if diag.enabled:
+                try:
+                    diag.metric("texture_change_v7", texture_diagnostics(painted, image, mask))
+                except Exception as exc:
+                    logger.warning("V7 texture diagnostics skipped: %s", exc)
+                diag.capture("04b_color_calibrated", calibrated, note="V7: bounded color calibration before composition")
+            logger.info("color_calibration_v7: %s", calibration)
         out = _hybrid_finish(
-            painted_ai=painted, original=image, mask=mask,
+            painted_ai=calibrated, original=image, mask=mask,
             target_rgb=request.target_rgb, material=request.material,
             feather_px=_cfg("MASK_FEATHER_PX", 2.0), request=request,
             ai_texture_influence=float(_cfg("CLOUDFLARE_AI_TEXTURE_INFLUENCE", 0.18)),
             diag=diag,
         )
         finish_time = time.monotonic() - t_gen - gen_time
-        diag.capture("05_detail_restored", out, note="AI-preserve: композиция по SAM2 без повторной перекраски (при положительном AI influence)")
+        diag.capture("05_detail_restored", out, note="AI-preserve: композиция по SAM2 после опциональной коррекции V7")
         diag.capture("06_final", out, note="итог после композиции по маске")
         _record_quality_metrics(diag, out, image, mask, request.target_rgb)
         summary = diag.flush()
