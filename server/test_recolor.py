@@ -1303,39 +1303,43 @@ def test_hybrid_finish_uses_target_lightness_and_keeps_source_shading():
     assert np.array_equal(result[~mask], original[~mask])
 
 
-def test_hybrid_finish_reduces_generated_pattern_for_fabric_and_concrete():
-    """AI-сетка не должна заменять собственную фактуру ткани/бетона."""
+def test_hybrid_finish_preserves_ai_rgb_for_every_material():
+    """Positive influence preserves logos, neutral surfaces and AI texture."""
     from recolor.backends import _hybrid_finish
 
-    h, w = 128, 144
-    yy, xx = np.mgrid[:h, :w]
-    gradient = np.clip(120 + (xx - w / 2) * 0.4 + (yy - h / 2) * 0.15, 50, 200)
-    original = np.repeat(gradient.astype(np.uint8)[..., None], 3, axis=2)
-    mask = np.zeros((h, w), dtype=bool)
+    rng = np.random.default_rng(7)
+    original = rng.integers(0, 256, (96, 112, 3), dtype=np.uint8)
+    model_output = rng.integers(0, 256, original.shape, dtype=np.uint8)
+    mask = np.zeros(original.shape[:2], dtype=bool)
+    mask[8:-8, 8:-8] = True
+    # Intentionally unchanged white lining and multicoloured logo.
+    original[15:32, 15:85] = (244, 242, 230)
+    model_output[15:32, 15:85] = original[15:32, 15:85]
+    model_output[45:60, 40:65] = original[45:60, 40:65]
+    for material in ("metal", "glass", "fabric", "concrete", "wood", "plastic", "ceramic", "leather"):
+        result = _hybrid_finish(model_output, original, mask, (26, 35, 126),
+                                material, feather_px=0, ai_texture_influence=0.18)
+        assert np.array_equal(result[mask], model_output[mask]), material
+        assert np.array_equal(result[~mask], original[~mask]), material
+
+
+def test_hybrid_finish_only_blends_inward_boundary():
+    import cv2
+    from recolor.backends import _hybrid_finish
+
+    original = np.full((80, 100, 3), (240, 120, 20), dtype=np.uint8)
+    model_output = np.full_like(original, (20, 35, 140))
+    mask = np.zeros(original.shape[:2], dtype=bool)
     mask[10:-10, 10:-10] = True
-    checker = (((xx // 2 + yy // 2) % 2) * 70).astype(np.uint8)
-    model_output = np.stack((70 + checker, 55 + checker, 45 + checker), axis=-1).astype(np.uint8)
-
-    source_l = original[..., 0][mask].astype(float)
-    source_l -= source_l.mean()
-    source_rms = float(np.sqrt(np.mean(source_l ** 2)))
-
-    for material in ("fabric", "concrete"):
-        result = _hybrid_finish(
-            painted_ai=model_output,
-            original=original,
-            mask=mask,
-            target_rgb=(93, 64, 55),
-            material=material,
-            feather_px=0,
-            ai_texture_influence=0.18,
-        )
-        result_l = result[..., 0][mask].astype(float)
-        result_l -= result_l.mean()
-        result_rms = float(np.sqrt(np.mean(result_l ** 2)))
-        # The source has a broad lighting gradient; the artificial 2px grid
-        # should not multiply its contrast by a large factor.
-        assert result_rms < source_rms * 1.35, (material, source_rms, result_rms)
+    mask[30:45, 40:55] = False  # protected interior hole
+    result = _hybrid_finish(model_output, original, mask, (26, 35, 126),
+                            "metal", feather_px=2.0, ai_texture_influence=0.18)
+    core = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    assert np.array_equal(result[core], model_output[core])
+    assert np.array_equal(result[~mask], original[~mask])
+    assert np.any(result[mask & ~core] != model_output[mask & ~core])
+    assert np.array_equal(_hybrid_finish(model_output, original, np.zeros_like(mask),
+                            (26, 35, 126), "metal", 2.0), original)
 
 
 def test_fabric_prompt_mentions_curtain_geometry():

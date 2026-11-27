@@ -516,7 +516,7 @@ class CloudflareBackend(_AnalyzingMixin):
             ai_texture_influence=float(_cfg("CLOUDFLARE_AI_TEXTURE_INFLUENCE", 0.18)),
         )
         finish_time = time.monotonic() - t_gen - gen_time
-        diag.capture("05_detail_restored", out, note="после восстановления деталей и коррекции цвета")
+        diag.capture("05_detail_restored", out, note="AI-preserve: композиция по SAM2 без повторной перекраски (при положительном AI influence)")
         diag.capture("06_final", out, note="итог после композиции по маске")
         _record_quality_metrics(diag, out, image, mask, request.target_rgb)
         summary = diag.flush()
@@ -618,8 +618,8 @@ class CloudflareBackend(_AnalyzingMixin):
             issue = _validate_generated(painted, request.image_rgb, mask, request.target_rgb)
             if issue is None:
                 # Retry only when a large fraction of eligible pixels clearly
-                # remain unchanged. Pixels that changed to the wrong hue are
-                # still recoverable by the final chroma correction.
+                # remain unchanged. This is only a coarse generation check;
+                # the final AI-preserve finish will not force a hue match.
                 issue = _validate_pixel_coverage(
                     painted, request.image_rgb, mask, request.target_rgb,
                     request.material, residual_threshold=0.62,
@@ -1178,10 +1178,15 @@ def _hybrid_finish(
     request: RecolorRequest | None = None,
     ai_texture_influence: float = 0.12,
 ) -> np.ndarray:
-    """AI-first finish: repair only confidently missed areas inside SAM2.
+    """Preserve the accepted FLUX result; composite only at the SAM2 boundary.
 
-    Zero influence retains the explicit source-only mode for compatibility.
-    Positive influence is not a global texture or saturation multiplier.
+    A SAM2 object mask is not a semantic paint mask. An unchanged pixel can
+    be a logo, lining, key, reflection or other intentionally preserved part.
+    Chroma-distance heuristics cannot safely distinguish those from missed
+    paint. Never rewrite them, force a HEX match or globally filter texture.
+
+    Zero influence retains the explicit legacy source-only mode. Any positive
+    influence uses the generated RGB values, without a global blend.
     """
     src = np.asarray(original, dtype=np.uint8)
     m = ops.to_mask_array(mask)
@@ -1196,69 +1201,23 @@ def _hybrid_finish(
     if ai.shape != src.shape or not np.isfinite(ai).all():
         raise ValueError("invalid AI output for hybrid finish")
     ai = np.clip(ai, 0, 255).astype(np.uint8)
-    if cv2 is None:
-        return _composite(ai, src, m, feather_px)
 
-    # Work only on selected pixels. LAB differences use OpenCV's 8-bit scale.
-    source_lab = cv2.cvtColor(src, cv2.COLOR_RGB2LAB).astype(np.float32)
-    ai_lab = cv2.cvtColor(ai, cv2.COLOR_RGB2LAB).astype(np.float32)
-    target = cv2.cvtColor(np.uint8([[np.clip(target_rgb, 0, 255)]]),
-                          cv2.COLOR_RGB2LAB)[0, 0].astype(np.float32)
-    delta = target[1:] - source_lab[..., 1:]
-    change = ai_lab[..., 1:] - source_lab[..., 1:]
-    den = np.sum(delta * delta, axis=2)
-    progress = np.sum(change * delta, axis=2) / np.maximum(den, 1.0)
-    chroma_change = np.linalg.norm(change, axis=2)
-    # A missed pixel must be both far from the target originally and still
-    # close to its original chroma. Do not force already edited pixels to HEX.
-    missed = m & (den > 18.0 ** 2) & (progress < 0.22) & (chroma_change < 15.0)
-    # Neutral-to-neutral edits require a luminance check instead.
-    dl = target[0] - source_lab[..., 0]
-    al = ai_lab[..., 0] - source_lab[..., 0]
-    neutral = np.linalg.norm(target[1:] - 128.0) < 12.0
-    if neutral:
-        missed |= m & (den <= 18.0 ** 2) & (np.abs(dl) > 35.0) & (np.abs(al) < 9.0)
-    # Suppress isolated detections and keep only coherent areas. Do not expand
-    # the repair into successfully recolored pixels or outside the selection.
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    missed = cv2.morphologyEx(missed.astype(np.uint8), cv2.MORPH_OPEN, kernel).astype(bool) & missed
-    result = ai.copy()
-    if _normalize_material(material) in {"fabric", "concrete"}:
-        # Suppress excessive generated fine texture only when it exceeds the
-        # source by a substantial margin. Mask-normalized blur avoids halos.
-        weights = m.astype(np.float32)
-        norm = np.maximum(cv2.GaussianBlur(weights, (0, 0), 2.5), 1e-6)
-        def lowpass(channel):
-            return cv2.GaussianBlur(channel * weights, (0, 0), 2.5) / norm
-        ai_l = ai_lab[..., 0]
-        src_l = source_lab[..., 0]
-        ai_low = lowpass(ai_l)
-        ai_high = ai_l - ai_low
-        src_high = src_l - lowpass(src_l)
-        ai_rms = float(np.sqrt(np.mean(ai_high[m] ** 2)))
-        src_rms = float(np.sqrt(np.mean(src_high[m] ** 2)))
-        if ai_rms > max(5.0, 2.0 * src_rms):
-            adjusted = ai_lab.copy()
-            adjusted[..., 0][m] = np.clip(
-                ai_low[m] + ai_high[m] * min(1.0, max(3.0, src_rms) / ai_rms), 0, 255)
-            filtered = cv2.cvtColor(np.round(adjusted).astype(np.uint8), cv2.COLOR_LAB2RGB)
-            result[m] = filtered[m]
-    if missed.any():
-        # Derive local repair from source shading, but do not add AI detail
-        # twice. Leave successful AI highlights, shadows and texture untouched.
-        repaired = source_lab[missed].copy()
-        l = repaired[:, 0]
-        center = float(np.median(l))
-        repaired[:, 0] = np.clip(target[0] + 0.85 * (l - center), 0, 255)
-        repaired[:, 1:] = np.clip(target[1:] + 0.12 * (
-            repaired[:, 1:] - np.median(repaired[:, 1:], axis=0)), 0, 255)
-        rgb = cv2.cvtColor(np.round(repaired).astype(np.uint8)[None, ...],
-                           cv2.COLOR_LAB2RGB)[0]
-        alpha = ops.feather_mask(missed, 2.0)[missed, None]
-        result[missed] = np.round(ai[missed] * (1 - alpha) + rgb * alpha).astype(np.uint8)
-    logger.info("hybrid_finish: AI-first material=%s repaired=%d/%d pixels",
-                material, int(missed.sum()), int(m.sum()))
-    return _composite(result, src, m, feather_px)
+    # Keep the existing setting as an upper bound, but use a very narrow
+    # inward ramp for AI edits: a wider blend reintroduces the old colour
+    # along the silhouette. No dilation or mixing beyond the SAM2 mask.
+    edge_width = min(max(0.0, float(feather_px)), 1.25)
+    alpha = np.clip(ops.feather_mask(m, edge_width), 0.0, 1.0)
+    edge = m & (alpha < 1.0)
+    out = src.copy()
+    out[m] = ai[m]
+    if edge.any():
+        a = alpha[edge, None].astype(np.float32)
+        out[edge] = np.rint(ai[edge].astype(np.float32) * a +
+                            src[edge].astype(np.float32) * (1.0 - a)).astype(np.uint8)
+    logger.info("hybrid_finish: AI-preserve material=%s repaired=0/%d pixels "
+                "edge_blended=%d feather=%.2f",
+                material, int(m.sum()), int(edge.sum()), edge_width)
+    return out
 
 
 def _source_texture_finish(
