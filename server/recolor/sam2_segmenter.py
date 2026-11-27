@@ -631,7 +631,16 @@ def segment_with_sam2(
             "please tap the object again"
         )
 
-    if area_ratio < 0.0005 or area_ratio > 0.78:
+    # Large surfaces (walls, floors, upholstery) are valid targets. Keep
+    # rejecting near-full-frame masks and require strong agreement for masks
+    # above the former 78% guard. A stable mask is not semantic proof.
+    large_surface = area_ratio > 0.78
+    stable_large = (
+        len(selected) >= 3 and mask_source == "consensus"
+        and iou >= 0.95 and float(primary_score) >= 0.90
+        and float(np.mean(selected_scores)) >= 0.90
+    )
+    if area_ratio < 0.0005 or area_ratio >= 0.995 or (large_surface and not stable_large):
         _logger.warning(
             "segment_with_sam2: implausible mask area=%.4f (%.1f%% of image) — "
             "primary_area=%d consensus_area=%d iou=%.3f masks=%d",
@@ -642,6 +651,12 @@ def segment_with_sam2(
             "SAM 2 produced an implausible object mask "
             f"({area_ratio * 100:.1f}% of image); "
             "please tap the object again"
+        )
+
+    if large_surface:
+        _logger.info(
+            "segment_with_sam2: large surface accepted area=%.2f%% iou=%.3f score=%.3f",
+            area_ratio * 100.0, iou, float(primary_score),
         )
 
     # Close tiny pinholes only. Preserve large gaps, such as spaces between

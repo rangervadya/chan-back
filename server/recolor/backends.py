@@ -439,7 +439,13 @@ class CloudflareBackend(_AnalyzingMixin):
             "Объект выделен локальной SAM 2; маска передаётся в FLUX через Cloudflare Workers AI."
         ]
         generic_labels = {"", "object", "selected object", "unknown object", "объект"}
-        if label.casefold() in generic_labels:
+        large_surface = float(mask.mean()) >= 0.35
+        generic_request = label.casefold() in generic_labels
+        if large_surface and generic_request:
+            label = "selected surface"
+            notes.append("Large surface: SAM 2 mask takes priority over point-based Vision label.")
+            logger.info("cloudflare: large surface mode area=%.2f%%; skipping point-based Vision", float(mask.mean()) * 100)
+        elif generic_request:
             detected_label, describe_notes = self._describe(request)
             notes.extend(describe_notes)
             if detected_label and detected_label.casefold() not in generic_labels:
@@ -457,6 +463,9 @@ class CloudflareBackend(_AnalyzingMixin):
             model_choice = "klein"
         model_name = (getattr(self.client, "klein_model", "") if model_choice == "klein"
                       else getattr(self.client, "inpaint_model", ""))
+        if large_surface and generic_request and model_choice == "klein":
+            prompt = _surface_recolor_prompt(request)
+        diag.metric("large_surface_mode", large_surface and generic_request)
         diag.metric("recolor_model", model_choice)
         diag.metric("recolor_model_real", model_name)
         diag.metric("prompt", prompt)
@@ -543,7 +552,14 @@ class CloudflareBackend(_AnalyzingMixin):
             attempts = int(_cfg("CLOUDFLARE_KLEIN_ATTEMPTS", 2))
         attempts = max(1, min(int(attempts), 3))
         last: Exception | None = None
+        quality_rejected = False
         for attempt in range(attempts):
+            attempt_prompt = prompt
+            if recolor_model == "klein" and quality_rejected:
+                # A second seed cannot resolve a contradictory object name.
+                # Retry with a mask-first instruction after a quality failure.
+                attempt_prompt = _surface_recolor_prompt(request, retry=True)
+                logger.info("cloudflare: retry with mask-first surface prompt")
             seed = int(np.random.default_rng(attempt).integers(1, 2**31 - 1))
             t_attempt = time.monotonic()
             try:
@@ -577,7 +593,7 @@ class CloudflareBackend(_AnalyzingMixin):
                         guidance, requested_steps,
                     )
                     generated = self.client.recolor_klein(
-                        gen_image, gen_mask, prompt=prompt,
+                        gen_image, gen_mask, prompt=attempt_prompt,
                         size=int(_cfg("CLOUDFLARE_KLEIN_SIZE", 768)), seed=seed,
                         guidance=guidance,
                     )
@@ -628,10 +644,13 @@ class CloudflareBackend(_AnalyzingMixin):
                 logger.info("cloudflare: %s attempt %d/%d ok in %.3fs",
                             recolor_model, attempt + 1, attempts, time.monotonic() - t_attempt)
                 return np.clip(np.asarray(painted), 0, 255).astype(np.uint8)
+            quality_rejected = True
             last = CloudflareAIError(issue, status=0)
             logger.warning("Cloudflare %s attempt %d/%d rejected: %s", recolor_model, attempt + 1, attempts, issue)
             if diag is not None:
                 diag.metric(f"generation_attempt_{attempt + 1}", issue)
+                if isinstance(painted, np.ndarray) and painted.ndim == 3 and painted.shape[2] == 3:
+                    diag.capture(f"04_rejected_attempt_{attempt + 1}", painted, note=issue)
         message = f"{recolor_model}: все попытки дали некорректный результат" + (f"; последняя ошибка: {last}" if last else "")
         if isinstance(last, CloudflareAIError):
             raise CloudflareAIError(message, status=last.status, retryable=last.retryable) from last
@@ -1082,6 +1101,27 @@ def build_recolor_prompt(
         "build_recolor_prompt: material=%s color=%s object_label=%s prompt_len=%d",
         material, color, label, len(prompt),
     )
+    return prompt
+
+
+def _surface_recolor_prompt(request: RecolorRequest, retry: bool = False) -> str:
+    """Mask-first instructions, without guessing the selected object's identity."""
+    rgb = tuple(int(v) for v in request.target_rgb)
+    hex_color = "#{:02X}{:02X}{:02X}".format(*rgb)
+    color = _color_name(request)
+    prompt = (
+        "Edit reference photo input_image_0. Reference input_image_1 is its "
+        "black-and-white spatial selection guide, not a photo or a texture. "
+        f"Change the existing surface throughout the white selected region to {color} ({hex_color}). "
+        "Cover the whole selected surface, including regions extending beyond the frame; "
+        "do not limit the edit to a small recognizable object or accessory. "
+        "Keep every black unselected region unchanged. Preserve the original material, "
+        "texture, geometry, perspective, lighting, shadows and highlights. "
+        "Keep existing lettering, logos, seams and hardware recognizable. "
+        "Do not add or redesign anything. Return the edited photograph, not the mask."
+    )
+    if retry:
+        prompt += " The primary edit is the visible color change across the entire white region, not a small detail."
     return prompt
 
 
