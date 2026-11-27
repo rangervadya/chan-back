@@ -452,64 +452,6 @@ class CloudflareBackend(_AnalyzingMixin):
                 label = detected_label
         label = _normalize_object_label(label)
         diag.metric("object_label", label)
-
-        # Text-safe route: generative image models routinely rewrite small
-        # legends/logos even when prompted to preserve them. If PP-OCRv6 finds
-        # text on the selected surface, skip generative editing and use the local
-        # colour transform. This keeps every original glyph in place.
-        import os
-        safe_mode = os.getenv("CHAMELION_TEXT_PRESERVATION", "1").strip().lower() not in {
-            "0", "false", "off", "no"
-        }
-        if safe_mode:
-            try:
-                from .text_preservation import detect_words
-                text_boxes, text_status = detect_words(image, mask)
-            except Exception as exc:  # text detection must fail safe
-                text_boxes, text_status = [], f"detector_error:{type(exc).__name__}"
-            diag.metric("text_safe_detection", {
-                "detector": "PP-OCRv6/RapidOCR detection-only",
-                "status": text_status,
-                "detected_boxes": len(text_boxes),
-            })
-            detector_failed = str(text_status).startswith("detector_error")
-            if text_boxes or detector_failed:
-                safe_out = _source_texture_finish(
-                    image, image, mask, request.target_rgb,
-                    _normalize_material(request.material),
-                    float(_cfg("MASK_FEATHER_PX", 2.0)), request,
-                    ai_texture_influence=0.0,
-                )
-                diag.metric("recolor_model", "local_text_safe")
-                diag.metric("text_safe_fallback", True)
-                diag.capture("04_model_output", safe_out,
-                             note="text-safe: детерминированная перекраска без генерации текста")
-                diag.capture("05_detail_restored", safe_out,
-                             note="исходные надписи и детали сохранены")
-                diag.capture("06_final", safe_out,
-                             note="итоговая перекраска с защитой текста")
-                _record_quality_metrics(diag, safe_out, image, mask, request.target_rgb)
-                if text_boxes:
-                    notes.append(
-                        f"Обнаружены надписи ({len(text_boxes)} областей): генеративная модель пропущена, "
-                        "применена локальная перекраска для сохранения исходных букв и логотипов."
-                    )
-                else:
-                    notes.append(
-                        "Детектор текста недоступен: генерация пропущена, "
-                        "применена безопасная локальная перекраска без изменения букв."
-                    )
-                summary = diag.flush()
-                _append_diag_note(notes, summary)
-                logger.info(
-                    "cloudflare: text-safe local recolour — boxes=%d detector=%s total=%.3fs; generation skipped",
-                    len(text_boxes), text_status, time.monotonic() - t_start,
-                )
-                return BackendResult(
-                    image_rgb=safe_out, backend="cloudflare-text-safe-local",
-                    segmentation=seg, object_label=label, notes=notes,
-                )
-        notes.append("Текст на выбранной поверхности не обнаружен; запускаю генеративную перекраску.")
         color_name = _color_name(request)
         prompt = build_recolor_prompt(request, label, color_name)
         model_name = (getattr(self.client, "klein_model", "") if model_choice == "klein"
