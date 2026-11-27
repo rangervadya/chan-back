@@ -546,6 +546,23 @@ class CloudflareBackend(_AnalyzingMixin):
                     logger.warning("V7 texture diagnostics skipped: %s", exc)
                 diag.capture("04b_color_calibrated", calibrated, note="V7: bounded color calibration before composition")
             logger.info("color_calibration_v7: %s", calibration)
+        # V8: optional local glyph preservation. Never block successful FLUX.
+        if model_choice == "klein" and cv2 is not None:
+            import os
+            text_mode = os.getenv("CHAMELION_TEXT_PRESERVATION", "0").strip().lower()
+            text_info = {"status": "disabled", "changed_pixels": 0}
+            text_mask = np.zeros(mask.shape, dtype=np.uint8)
+            if text_mode not in {"0", "false", "off", "no"} and float(_cfg("CLOUDFLARE_AI_TEXTURE_INFLUENCE", 0.18)) > 0:
+                try:
+                    from .text_preservation import restore_text
+                    calibrated, text_mask, text_info = restore_text(calibrated, image, mask)
+                except Exception as exc:
+                    logger.warning("V8 text preservation skipped: %s", exc)
+                    text_info = {"status": "error_fallback_v7", "changed_pixels": 0}
+            diag.metric("text_preservation_v8", text_info)
+            diag.capture("04c_text_mask", text_mask, note="V8: detected glyph pixels only")
+            diag.capture("04d_text_restored", calibrated, note="V8: local text restoration")
+            logger.info("text_preservation_v8: %s", text_info)
         out = _hybrid_finish(
             painted_ai=calibrated, original=image, mask=mask,
             target_rgb=request.target_rgb, material=request.material,
