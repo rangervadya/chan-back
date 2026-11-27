@@ -43,10 +43,7 @@ RUN python -m pip install -r requirements.txt
 RUN python -m pip install "setuptools>=64" wheel "huggingface-hub>=0.25.0" "hydra-core>=1.3.2" "iopath>=0.1.10" \
     && python -m pip install --no-deps --no-build-isolation "sam2==1.1.0"
 
-# V8: local text localization; separate layer keeps the ML dependency cache.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus \
-    && rm -rf /var/lib/apt/lists/*
+# RapidOCR + ONNX Runtime are installed from requirements.txt.
 
 COPY app.py config.py logger.py ./
 COPY recolor ./recolor
