@@ -430,42 +430,38 @@ class CloudflareBackend(_AnalyzingMixin):
                 retryable=False,
             )
 
-        # Prefer an explicit object label supplied by the client. If the client
-        # only sends the generic "object" value, use the already configured
-        # Cloudflare vision model to identify what was tapped. The analyzer is
-        # best-effort: a vision failure must never block the recolor request.
+        # The SAM2 selection is authoritative. Point-based Vision frequently
+        # names a different object (e.g. keyboard instead of a carton).
+        # Do not send guessed nouns to Klein. Explicit client labels are kept.
         label = str(request.object_name or "").strip() or "selected object"
-        notes = [
-            "Объект выделен локальной SAM 2; маска передаётся в FLUX через Cloudflare Workers AI."
-        ]
-        generic_labels = {"", "object", "selected object", "unknown object", "объект"}
+        notes = ["Объект выделен локальной SAM 2; маска передаётся в FLUX через Cloudflare Workers AI."]
+        generic_labels = {"", "object", "selected object", "selected surface", "unknown object", "объект"}
         large_surface = float(mask.mean()) >= 0.35
         generic_request = label.casefold() in generic_labels
-        if large_surface and generic_request:
+        model_choice = str(_cfg("CLOUDFLARE_RECOLOR_MODEL", "klein")).strip().lower()
+        if model_choice not in {"klein", "inpaint"}:
+            logger.warning("Неподдерживаемый CLOUDFLARE_RECOLOR_MODEL=%r; использую klein", model_choice)
+            model_choice = "klein"
+        if generic_request and model_choice == "klein":
             label = "selected surface"
-            notes.append("Large surface: SAM 2 mask takes priority over point-based Vision label.")
-            logger.info("cloudflare: large surface mode area=%.2f%%; skipping point-based Vision", float(mask.mean()) * 100)
+            logger.info("cloudflare: mask-first mode area=%.2f%%; skipping point-based Vision", float(mask.mean()) * 100)
         elif generic_request:
             detected_label, describe_notes = self._describe(request)
             notes.extend(describe_notes)
             if detected_label and detected_label.casefold() not in generic_labels:
                 label = detected_label
-                logger.info("cloudflare: object label resolved by vision: %s", label)
-            else:
-                label = "selected object"
         label = _normalize_object_label(label)
         diag.metric("object_label", label)
         color_name = _color_name(request)
         prompt = build_recolor_prompt(request, label, color_name)
-        model_choice = str(_cfg("CLOUDFLARE_RECOLOR_MODEL", "klein")).strip().lower()
-        if model_choice not in {"klein", "inpaint"}:
-            logger.warning("Неподдерживаемый CLOUDFLARE_RECOLOR_MODEL=%r; использую klein", model_choice)
-            model_choice = "klein"
         model_name = (getattr(self.client, "klein_model", "") if model_choice == "klein"
                       else getattr(self.client, "inpaint_model", ""))
         if large_surface and generic_request and model_choice == "klein":
             prompt = _surface_recolor_prompt(request)
         diag.metric("large_surface_mode", large_surface and generic_request)
+        diag.metric("prompt_version", "v6-mask-first")
+        diag.metric("target_material", _normalize_material(request.material))
+        diag.metric("target_rgb", list(request.target_rgb))
         diag.metric("recolor_model", model_choice)
         diag.metric("recolor_model_real", model_name)
         diag.metric("prompt", prompt)
@@ -502,6 +498,11 @@ class CloudflareBackend(_AnalyzingMixin):
         except Exception as exc:  # noqa: BLE001
             notes.append(f"ГЕНЕРАЦИЯ НЕ ВЫПОЛНЕНА ({model_choice}, {model_name}): {exc}")
             logger.error("Cloudflare generation failed: %s", exc)
+            diag.metric("generation_error", str(exc))
+            diag.flush()
+            # Provider policy refusals are terminal, not a quality retry.
+            if isinstance(exc, CloudflareAIError) and _provider_flagged(exc):
+                raise
             if _cfg("CLOUDFLARE_ALLOW_LOCAL_FALLBACK", False):
                 notes.append("Включён явный CLOUDFLARE_ALLOW_LOCAL_FALLBACK; возвращаю локальную перекраску")
                 return self._local_finish(request, seg, notes, object_label=label, fallback=True, diag=diag)
@@ -563,6 +564,9 @@ class CloudflareBackend(_AnalyzingMixin):
                 logger.info("cloudflare: retry with mask-first surface prompt")
             seed = int(np.random.default_rng(attempt).integers(1, 2**31 - 1))
             t_attempt = time.monotonic()
+            if diag is not None:
+                diag.metric(f"prompt_attempt_{attempt + 1}", attempt_prompt)
+                diag.metric(f"seed_attempt_{attempt + 1}", seed)
             try:
                 if recolor_model == "inpaint":
                     painted = self.client.inpaint(
@@ -628,7 +632,9 @@ class CloudflareBackend(_AnalyzingMixin):
                 last = exc
                 logger.warning("Cloudflare %s attempt %d/%d: %s", recolor_model, attempt + 1, attempts, exc)
                 # Credentials, account/model permissions and quota failures do not improve by retrying.
-                if isinstance(exc, CloudflareAIError) and not exc.retryable and exc.status in {400, 401, 403, 404, 429}:
+                if diag is not None:
+                    diag.metric(f"generation_attempt_{attempt + 1}", str(exc))
+                if isinstance(exc, CloudflareAIError) and (not exc.retryable or _provider_flagged(exc)):
                     break
                 continue
 
@@ -889,22 +895,14 @@ def _color_name(request: RecolorRequest) -> str:
         logger.info("_color_name: using provided color_name=%s", provided)
         return provided
 
-    raw_hex = getattr(request, "color_hex", None)
+    # The rendered target RGB is authoritative; a default color_hex=0 can
+    # otherwise generate contradictory text such as black (#FF5252).
     try:
-        if isinstance(raw_hex, str):
-            value_str = raw_hex.strip()
-            if value_str.startswith("#"):
-                value_str = value_str[1:]
-            if value_str.lower().startswith("0x"):
-                value_str = value_str[2:]
-            value = int(value_str, 16)
-        else:
-            value = int(raw_hex)
-        if not 0 <= value <= 0xFFFFFF:
-            raise ValueError("HEX color must be between 0x000000 and 0xFFFFFF")
+        r, g, b = (int(np.clip(int(c), 0, 255)) for c in request.target_rgb)
+        value = (r << 16) | (g << 8) | b
         hex_code = f"#{value:06X}"
-    except (TypeError, ValueError):
-        logger.warning("_color_name: invalid color_hex=%r", raw_hex)
+    except (AttributeError, TypeError, ValueError):
+        logger.warning("_color_name: invalid target_rgb")
         return ""
 
     try:
@@ -924,18 +922,19 @@ def _color_name(request: RecolorRequest) -> str:
     return hex_code
 
 
-# Material is the requested surface finish, not an assumed source material.
+# A single target finish, expressed visually rather than as conflicting
+# conditional instructions about the original material.
 _TARGET_FINISH = {
-    "wood": "wood veneer with clearly visible natural directional wood grain, fine pores and subtle tonal variation; replace the old weave or finish",
-    "leather": "leather with clearly visible fine irregular pebbled grain, natural pores and soft leather sheen; replace the old weave or finish",
-    "fabric": "textile with fine visible woven threads, realistic fiber texture and soft diffuse sheen; replace incompatible old surface texture",
-    "metal": "metal with subtle brushed microtexture and physically plausible metallic reflections; replace incompatible old surface texture",
-    "bronze": "bronze metal with fine metallic microtexture and realistic warm specular reflections; replace incompatible old surface texture",
-    "plastic": "smooth molded plastic with fine surface finish and soft specular highlights; replace incompatible old surface texture",
-    "ceramic": "ceramic with a smooth glaze and subtle natural ceramic microtexture; replace incompatible old surface texture",
-    "concrete": "concrete with fine mineral aggregate, subtle pores and matte roughness; replace incompatible old surface texture",
-    "glass": "a tinted glass-like finish with realistic glass reflections and edge highlights; preserve existing transparency where present, do not invent hidden scenery",
-    "no_texture": "smooth uniform matte finish without visible grain, weave, pores or surface pattern; keep realistic shading and relief",
+    "wood": "natural wood veneer with clearly visible directional wood grain and fine pores",
+    "leather": "leather with clearly visible irregular pebbled grain and natural pores",
+    "fabric": "textile with visible fine woven threads and soft diffuse sheen",
+    "metal": "metal with fine brushed texture and realistic metallic reflections",
+    "bronze": "bronze with fine metallic microtexture and warm reflections",
+    "plastic": "smooth molded plastic with soft specular highlights",
+    "ceramic": "ceramic with a smooth glaze and realistic highlights",
+    "concrete": "matte concrete with fine mineral aggregate and subtle pores",
+    "glass": "a tinted glass-like finish with realistic reflections, retaining existing transparency",
+    "no_texture": "a smooth uniform matte finish without visible grain or surface pattern",
 }
 
 
@@ -943,66 +942,46 @@ def _material_finish_instruction(request: RecolorRequest) -> str:
     material = _normalize_material(getattr(request, "material", "object"))
     finish = _TARGET_FINISH.get(material)
     if finish is None:
-        return "Change color only; preserve the source material and its existing texture."
-    rule = (
-        f"TARGET MATERIAL: {material}. Apply a visibly recognizable {finish}. "
-        "If the original material is different, replace its surface appearance with the requested finish. "
-        "If it already matches, retain its natural detail and recolor it. "
-        "The material change is a surface treatment, not a change in object shape. "
-        "Follow the existing surface perspective, curvature and folds; keep texture scale consistent. "
-        "Do not merely tint the original material."
-    )
+        return "Change only the color; retain the existing material and texture."
+    rule = f"TARGET MATERIAL: {material}. The selected surface should look like {finish}."
     if material in {"metal", "bronze"} and bool(getattr(request, "patina", False)):
-        rule += " Add subtle physically plausible aged-metal patina, without damage or invented corrosion."
+        rule += " Add subtle aged-metal patina."
     return rule
 
 
-def build_recolor_prompt(
-    request: RecolorRequest,
-    object_label: str,
-    color_name: str,
-) -> str:
-    """Apply the requested material appearance and color without changing geometry."""
-    material = _normalize_material(getattr(request, "material", "object"))
-    try:
-        rgb = tuple(int(np.clip(int(v), 0, 255)) for v in request.target_rgb)
-        if len(rgb) != 3:
-            raise ValueError("RGB must have three channels")
-    except (AttributeError, TypeError, ValueError):
-        rgb = (128, 128, 128)
+def build_recolor_prompt(request: RecolorRequest, object_label: str, color_name: str) -> str:
+    """Specify the visible edit, selected region and unchanged structures."""
+    rgb = tuple(int(np.clip(int(v), 0, 255)) for v in request.target_rgb)
     hex_color = "#{:02X}{:02X}{:02X}".format(*rgb)
     color = " ".join(str(color_name or hex_color).split())[:64]
     label = " ".join(str(object_label or "selected surface").split())[:80]
-    if label.casefold() in {"object", "unknown object", "selected object"}:
-        label = "selected surface"
+    generic = label.casefold() in {"object", "unknown object", "selected object", "selected surface", "объект"}
+    context = "" if generic else f" Selected surface context: {label}."
     prompt = (
-        "Edit the original photograph input_image_0. input_image_1 is the matching black-and-white "
-        "spatial selection guide, not image content. White marks the entire editable surface; black stays unchanged. "
-        f"Apply the target color {color} ({hex_color}, RGB {rgb}) throughout the white selected region. "
-        f"Object context: {label}. The selection guide takes priority over the object name. "
-        f"{_material_finish_instruction(request)} "
-        "Preserve the original silhouette, proportions, perspective, seams, folds, lighting direction and shadows. "
-        "Keep logos, lettering, hardware and unselected objects intact. "
-        "Allow material-appropriate highlights and microtexture, but do not invent new objects or alter geometry. "
-        "Return the photorealistic edited photo, not the guide."
+        "Edit the photograph input_image_0. In input_image_1, white marks the selected surface; black stays unchanged. "
+        f"Apply {color} ({hex_color}) and the following finish across the selected surface."
+        f"{context} {_material_finish_instruction(request)} "
+        "Keep the original silhouette, perspective, folds, seams, lighting and shadows. "
+        "Keep logos, lettering, separate hardware, keys and other distinct components recognizable and unchanged. "
+        "The finish follows the existing surface relief. Return the edited photograph."
     )
     if any(token in label.casefold() for token in ("curtain", "drapery", "штор", "занавес")):
-        prompt += " Preserve the existing vertical drape, pleats, hems and positions of all folds."
+        prompt += " Retain the existing vertical drape and pleats."
     logger.info("build_recolor_prompt: material=%s color=%s object_label=%s prompt_len=%d",
-                material, color, label, len(prompt))
+                _normalize_material(request.material), color, label, len(prompt))
     return prompt
 
 
 def _surface_recolor_prompt(request: RecolorRequest, retry: bool = False) -> str:
-    """Mask-first prompt for large surfaces and retries, retaining target material."""
     prompt = build_recolor_prompt(request, "selected surface", _color_name(request))
-    prompt += (
-        " Cover the whole white region, including surfaces extending beyond the frame; "
-        "do not limit the edit to a small recognizable object or accessory."
-    )
     if retry:
-        prompt += " Prioritize the requested color and surface finish across the entire white region, not a small detail."
-    return prompt
+        return prompt + " Apply the requested color and finish uniformly across the entire white surface, including any large unchanged patches."
+    return prompt + " Cover the entire white surface, including areas extending beyond the frame."
+
+
+def _provider_flagged(exc: Exception) -> bool:
+    message = str(exc).casefold()
+    return "[error 3030]" in message or "your output has been flagged" in message
 
 
 # Backwards compatibility with the earlier internal function name.

@@ -78,7 +78,7 @@ def _parse_error(response: Any) -> tuple[str, bool]:
                 if "message" in err:
                     message_parts.append(str(err["message"]))
     # Hard, non-retryable conditions -------------------------------------------------
-    non_retry_codes = {3036, 3037, 2200, 9103, 9105, 7003, 81044, 9100}
+    non_retry_codes = {3030, 3036, 3037, 2200, 9103, 9105, 7003, 81044, 9100}
     if any(c in non_retry_codes for c in codes):
         retryable = False
     if status == 429:

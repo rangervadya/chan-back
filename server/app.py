@@ -838,6 +838,9 @@ async def ai_recolor(
                 "Object segmentation is temporarily unavailable. Check SAM 2 model download/cache, server RAM, and server logs.",
             ) from e
         if isinstance(e, CloudflareAIError):
+            from recolor.backends import _provider_flagged
+            if _provider_flagged(e):
+                raise HTTPException(422, "Image generation was declined by the provider.") from e
             # Provider failures stay visible in logs, not leaked verbatim to app clients.
             status = 503 if e.status == 429 else 502
             detail = "Image generation service failed. Check Cloudflare credentials, model access, quota, and server logs."

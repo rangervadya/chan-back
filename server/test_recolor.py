@@ -1099,7 +1099,7 @@ class _FakeCloudflare:
         self.vision_model = "@cf/meta/llama-3.2-11b-vision-instruct"
 
     # --- генеративные методы (вызываются бэкендом) ---
-    def recolor_klein(self, image_rgb, mask, prompt, size=1024, seed=None):
+    def recolor_klein(self, image_rgb, mask, prompt, size=1024, seed=None, guidance=None):
         self.calls["klein"] += 1
         self.klein_kwargs = {"prompt": prompt, "size": size, "seed": seed}
 
@@ -1173,9 +1173,9 @@ def test_cloudflare_uses_flux_klein():
 
     assert client.calls["klein"] == 1, "FLUX.2 klein не вызван"
     assert client.calls["inpaint"] == 0, "SD-XL inpaint подменил FLUX"
-    assert client.calls["describe"] == 1, "vision-модель не опрошена"
+    assert client.calls["describe"] == 0, "point-based Vision must not override the mask"
     assert result.backend == "cloudflare"
-    assert result.object_label == "socket panel"
+    assert result.object_label == "selected surface"
     assert any("flux" in n.lower() or "нейросет" in n for n in result.notes), result.notes
 
     # Генеративный результат действительно использован

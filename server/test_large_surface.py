@@ -42,8 +42,8 @@ def test_surface_route(fraction,fail_first,monkeypatch):
     client=Client()
     request=RecolorRequest(image_rgb=image,point_x=50,point_y=5,material='plastic',color_r=46,color_g=125,color_b=50,color_hex=0x2E7D32,object_name='object')
     result=backends.CloudflareBackend(client).run(request)
-    assert client.describes == int(fraction<.35)
-    assert ('outlet' in client.prompts[0]) == (fraction<.35)
+    assert client.describes == 0
+    assert 'outlet' not in client.prompts[0]
     assert len(client.prompts)==1+int(fail_first)
     if fail_first:
         assert client.prompts[0]!=client.prompts[1]

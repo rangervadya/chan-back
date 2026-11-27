@@ -9,6 +9,7 @@ cleans up directories older than ``RETENTION_SECONDS``.
 from __future__ import annotations
 
 import os
+import json
 import time
 import uuid
 from typing import Any
@@ -140,4 +141,10 @@ class DiagnosticCollector:
             "metrics": dict(self.metrics),
             "notes": dict(self.notes),
         }
+        if self.enabled and self.dir is not None:
+            try:
+                with open(os.path.join(self.dir, "diagnostic.json"), "w", encoding="utf-8") as f:
+                    json.dump(summary, f, ensure_ascii=False, indent=2, default=str)
+            except (OSError, TypeError, ValueError) as exc:
+                logger.warning("diagnostic metadata save failed: %s", exc)
         return summary

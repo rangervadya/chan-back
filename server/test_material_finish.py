@@ -19,8 +19,9 @@ def test_target_finish_all_prompt_routes(material, feature):
                    backends._surface_recolor_prompt(request, retry=True)]:
         assert f'TARGET MATERIAL: {material}.' in prompt
         assert feature in prompt
-        assert 'replace its surface appearance' in prompt
-        assert 'Do not merely tint' in prompt
+        assert 'The selected surface should look like' in prompt
+        assert 'If the original material is different' not in prompt
+        assert len(prompt) < 950
         assert '#FF5252' in prompt
         assert 'black stays unchanged' in prompt
         assert 'silhouette' in prompt and 'folds' in prompt
