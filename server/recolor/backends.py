@@ -523,6 +523,7 @@ class CloudflareBackend(_AnalyzingMixin):
             target_rgb=request.target_rgb, material=request.material,
             feather_px=_cfg("MASK_FEATHER_PX", 2.0), request=request,
             ai_texture_influence=float(_cfg("CLOUDFLARE_AI_TEXTURE_INFLUENCE", 0.18)),
+            diag=diag,
         )
         finish_time = time.monotonic() - t_gen - gen_time
         diag.capture("05_detail_restored", out, note="AI-preserve: композиция по SAM2 без повторной перекраски (при положительном AI influence)")
@@ -1096,6 +1097,7 @@ def _hybrid_finish(
     feather_px: float,
     request: RecolorRequest | None = None,
     ai_texture_influence: float = 0.12,
+    diag: DiagnosticCollector | None = None,
 ) -> np.ndarray:
     """Preserve the accepted FLUX result; composite only at the SAM2 boundary.
 
@@ -1121,21 +1123,27 @@ def _hybrid_finish(
         raise ValueError("invalid AI output for hybrid finish")
     ai = np.clip(ai, 0, 255).astype(np.uint8)
 
-    # Keep the existing setting as an upper bound, but use a very narrow
-    # inward ramp for AI edits: a wider blend reintroduces the old colour
-    # along the silhouette. No dilation or mixing beyond the SAM2 mask.
-    edge_width = min(max(0.0, float(feather_px)), 1.25)
-    alpha = np.clip(ops.feather_mask(m, edge_width), 0.0, 1.0)
-    edge = m & (alpha < 1.0)
-    out = src.copy()
-    out[m] = ai[m]
-    if edge.any():
-        a = alpha[edge, None].astype(np.float32)
-        out[edge] = np.rint(ai[edge].astype(np.float32) * a +
-                            src[edge].astype(np.float32) * (1.0 - a)).astype(np.uint8)
-    logger.info("hybrid_finish: AI-preserve material=%s repaired=0/%d pixels "
-                "edge_blended=%d feather=%.2f",
-                material, int(m.sum()), int(edge.sum()), edge_width)
+    from .edge_refinement import refine_edge_alpha, composite_refined
+
+    matte = refine_edge_alpha(src, m, feather_px,
+                              getattr(request, "negative_points", ()))
+    out = composite_refined(src, ai, matte)
+    alpha = matte.alpha
+    edge = (alpha > 0) & (alpha < 1)
+    logger.info("hybrid_finish: AI-preserve refined edge material=%s repaired=0/%d pixels "
+                "edge_blended=%d colour_guided=%d extended=%d trimmed=%d",
+                material, int(m.sum()), int(edge.sum()), int(matte.y.size),
+                int((~m & (alpha > 0)).sum()), int((m & (alpha == 0)).sum()))
+    if diag is not None and diag.enabled:
+        diag.capture("02b_refined_alpha", np.rint(alpha * 255).astype(np.uint8),
+                     note="мягкая маска композиции; 0=фон, 255=объект")
+        overlay = src.astype(np.float32) * (1 - .45 * alpha[..., None])
+        overlay += np.array([0, 255, 0], dtype=np.float32) * (.45 * alpha[..., None])
+        diag.capture("02c_refined_overlay", np.rint(overlay).astype(np.uint8),
+                     note="уточнённая граница поверх оригинала")
+        diag.metric("refined_alpha_extended_pixels", int((~m & (alpha > 0)).sum()))
+        diag.metric("refined_alpha_trimmed_pixels", int((m & (alpha == 0)).sum()))
+        diag.metric("changed_outside_refined_alpha", int(np.any(out[alpha == 0] != src[alpha == 0], axis=1).sum()))
     return out
 
 

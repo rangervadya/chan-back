@@ -41,9 +41,8 @@ def feather_mask(mask, feather_px: float) -> np.ndarray:
     if feather_px <= 0 or cv2 is None:
         return m.astype(np.float32)
     feather_px = max(0.0, float(feather_px))
-    k = max(1, int(round(feather_px * 2.0)))
-    if k % 2 == 0:
-        k += 1
+    # OpenCV accepts only 3, 5 or DIST_MASK_PRECISE, not arbitrary odd sizes.
+    k = 3 if feather_px <= 1.5 else 5
     dist = cv2.distanceTransform(m.astype(np.uint8), cv2.DIST_L2, k)
     dist = dist.astype(np.float32)
     alpha = np.clip(dist / max(feather_px, 1e-6), 0.0, 1.0)
