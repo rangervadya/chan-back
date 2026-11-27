@@ -1178,6 +1178,99 @@ def _hybrid_finish(
     request: RecolorRequest | None = None,
     ai_texture_influence: float = 0.12,
 ) -> np.ndarray:
+    """AI-first finish: repair only confidently missed areas inside SAM2.
+
+    Zero influence retains the explicit source-only mode for compatibility.
+    Positive influence is not a global texture or saturation multiplier.
+    """
+    src = np.asarray(original, dtype=np.uint8)
+    m = ops.to_mask_array(mask)
+    if src.ndim != 3 or src.shape[2] != 3 or m.shape != src.shape[:2]:
+        raise ValueError(f"invalid source/mask shapes: {src.shape}, {m.shape}")
+    if not m.any():
+        return src.copy()
+    ai = np.asarray(painted_ai)
+    if ai_texture_influence <= 0:
+        return _source_texture_finish(ai, src, m, target_rgb, material,
+                                      feather_px, request, 0.0)
+    if ai.shape != src.shape or not np.isfinite(ai).all():
+        raise ValueError("invalid AI output for hybrid finish")
+    ai = np.clip(ai, 0, 255).astype(np.uint8)
+    if cv2 is None:
+        return _composite(ai, src, m, feather_px)
+
+    # Work only on selected pixels. LAB differences use OpenCV's 8-bit scale.
+    source_lab = cv2.cvtColor(src, cv2.COLOR_RGB2LAB).astype(np.float32)
+    ai_lab = cv2.cvtColor(ai, cv2.COLOR_RGB2LAB).astype(np.float32)
+    target = cv2.cvtColor(np.uint8([[np.clip(target_rgb, 0, 255)]]),
+                          cv2.COLOR_RGB2LAB)[0, 0].astype(np.float32)
+    delta = target[1:] - source_lab[..., 1:]
+    change = ai_lab[..., 1:] - source_lab[..., 1:]
+    den = np.sum(delta * delta, axis=2)
+    progress = np.sum(change * delta, axis=2) / np.maximum(den, 1.0)
+    chroma_change = np.linalg.norm(change, axis=2)
+    # A missed pixel must be both far from the target originally and still
+    # close to its original chroma. Do not force already edited pixels to HEX.
+    missed = m & (den > 18.0 ** 2) & (progress < 0.22) & (chroma_change < 15.0)
+    # Neutral-to-neutral edits require a luminance check instead.
+    dl = target[0] - source_lab[..., 0]
+    al = ai_lab[..., 0] - source_lab[..., 0]
+    neutral = np.linalg.norm(target[1:] - 128.0) < 12.0
+    if neutral:
+        missed |= m & (den <= 18.0 ** 2) & (np.abs(dl) > 35.0) & (np.abs(al) < 9.0)
+    # Suppress isolated detections and keep only coherent areas. Do not expand
+    # the repair into successfully recolored pixels or outside the selection.
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    missed = cv2.morphologyEx(missed.astype(np.uint8), cv2.MORPH_OPEN, kernel).astype(bool) & missed
+    result = ai.copy()
+    if _normalize_material(material) in {"fabric", "concrete"}:
+        # Suppress excessive generated fine texture only when it exceeds the
+        # source by a substantial margin. Mask-normalized blur avoids halos.
+        weights = m.astype(np.float32)
+        norm = np.maximum(cv2.GaussianBlur(weights, (0, 0), 2.5), 1e-6)
+        def lowpass(channel):
+            return cv2.GaussianBlur(channel * weights, (0, 0), 2.5) / norm
+        ai_l = ai_lab[..., 0]
+        src_l = source_lab[..., 0]
+        ai_low = lowpass(ai_l)
+        ai_high = ai_l - ai_low
+        src_high = src_l - lowpass(src_l)
+        ai_rms = float(np.sqrt(np.mean(ai_high[m] ** 2)))
+        src_rms = float(np.sqrt(np.mean(src_high[m] ** 2)))
+        if ai_rms > max(5.0, 2.0 * src_rms):
+            adjusted = ai_lab.copy()
+            adjusted[..., 0][m] = np.clip(
+                ai_low[m] + ai_high[m] * min(1.0, max(3.0, src_rms) / ai_rms), 0, 255)
+            filtered = cv2.cvtColor(np.round(adjusted).astype(np.uint8), cv2.COLOR_LAB2RGB)
+            result[m] = filtered[m]
+    if missed.any():
+        # Derive local repair from source shading, but do not add AI detail
+        # twice. Leave successful AI highlights, shadows and texture untouched.
+        repaired = source_lab[missed].copy()
+        l = repaired[:, 0]
+        center = float(np.median(l))
+        repaired[:, 0] = np.clip(target[0] + 0.85 * (l - center), 0, 255)
+        repaired[:, 1:] = np.clip(target[1:] + 0.12 * (
+            repaired[:, 1:] - np.median(repaired[:, 1:], axis=0)), 0, 255)
+        rgb = cv2.cvtColor(np.round(repaired).astype(np.uint8)[None, ...],
+                           cv2.COLOR_LAB2RGB)[0]
+        alpha = ops.feather_mask(missed, 2.0)[missed, None]
+        result[missed] = np.round(ai[missed] * (1 - alpha) + rgb * alpha).astype(np.uint8)
+    logger.info("hybrid_finish: AI-first material=%s repaired=%d/%d pixels",
+                material, int(missed.sum()), int(m.sum()))
+    return _composite(result, src, m, feather_px)
+
+
+def _source_texture_finish(
+    painted_ai: np.ndarray,
+    original: np.ndarray,
+    mask: np.ndarray,
+    target_rgb: tuple[int, int, int],
+    material: str,
+    feather_px: float,
+    request: RecolorRequest | None = None,
+    ai_texture_influence: float = 0.12,
+) -> np.ndarray:
     """Recolor the selected surface while retaining source lighting and texture.
 
     The target HEX now controls the base Lab lightness *and* chroma. The source
